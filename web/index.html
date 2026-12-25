@@ -33,6 +33,9 @@ input:not([type=file]){font:inherit;font-size:16px;min-height:44px;border:0;bord
 #setup{background:#0a2f52;padding:8px 16px;text-align:center;font-size:14px}
 svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none}
 #saved button svg{width:20px;height:20px}#saved .go{gap:8px}
+#setup small{display:block;font-size:13px;color:#a9c6df;font-variant-numeric:tabular-nums}
+#info{position:absolute;inset:0 0 auto;z-index:4;margin:0;padding:14px 16px;background:#0a2f52f2;color:#fff;font:13px/1.55 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#ver{margin:0;font-size:13px;text-align:center}
 #view{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
 #bar{background:#0a2f52;padding:6px max(6px,env(safe-area-inset-right)) max(6px,env(safe-area-inset-bottom)) max(6px,env(safe-area-inset-left))}
 #tools{display:flex;gap:4px;justify-content:space-between;max-width:560px;margin:auto}
@@ -79,10 +82,10 @@ svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.9;stroke
 <p id="msg" role="status"></p><progress id="prog" max="1" value="0" hidden></progress>
 <div id="iso" hidden><div class="row"><label class="opt">Редакция<select id="ed"></select></label><label class="opt">Ключ продукта, если есть<input id="pkey" placeholder="можно оставить пустым" autocomplete="off" autocapitalize="characters" spellcheck="false"></label></div>
 <div class="row"><button class="go" id="make">Подготовить Windows</button></div><p>Распаковка занимает минуты. Потом Windows один раз настраивает себя, на телефоне это может идти несколько часов. Поставьте телефон на зарядку и не закрывайте вкладку.</p></div>
-<div class="row" id="act" hidden><button class="go" id="run">Запустить</button><button class="alt" id="keep">Сохранить в браузере и запустить</button></div></section>
+<div class="row" id="act" hidden><button class="go" id="run">Запустить</button><button class="alt" id="keep">Сохранить в браузере и запустить</button></div></section><p id="ver"></p>
 </main>
-<section id="pc" hidden><div id="view"><div id="setup" role="status" hidden><span> </span></div>
-<div id="scr"><canvas id="c" width="720" height="400" tabindex="0" aria-label="Экран Windows"></canvas><div id="wait"></div><div id="toast" role="status"></div></div>
+<section id="pc" hidden><div id="view"><div id="setup" role="status" hidden><span> </span><small> </small></div>
+<div id="scr"><canvas id="c" width="720" height="400" tabindex="0" aria-label="Экран Windows"></canvas><div id="wait"></div><div id="toast" role="status"></div><pre id="info" hidden></pre></div>
 <div id="keys" role="group" aria-label="Клавиатура" hidden></div></div>
 <nav id="bar"><div id="tools"><button id="kbb" aria-label="Клавиатура" title="Клавиатура"><svg><use href="#i-kb"/></svg></button><button id="win" aria-label="Пуск" title="Пуск"><svg><use href="#i-win"/></svg></button><button id="cad" aria-label="Ctrl+Alt+Del" title="Ctrl+Alt+Del"><svg><use href="#i-cad"/></svg></button><button id="snap" aria-label="Сделать снимок" title="Сделать снимок"><svg><use href="#i-snap"/></svg></button><button id="pause" aria-label="Пауза" title="Пауза"><svg><use href="#i-pause"/></svg></button><button id="full" aria-label="Весь экран" title="Весь экран"><svg><use href="#i-full"/></svg></button><button id="off" aria-label="Выйти" title="Выйти"><svg><use href="#i-off"/></svg></button></div><span id="stat"></span></nav></section>
 <script type="module" src="app.js"></script></body></html>

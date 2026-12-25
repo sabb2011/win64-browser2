@@ -97,7 +97,7 @@ async function boot(src) {
     const cache = (phone ? Math.min(256, (navigator.deviceMemory || 4) * 32) : 768) * 2 ** 20, w = once();
     worker.postMessage({ ctl: cs, cache, open: [{ file: src.file, stored: src.stored, key: src.key, built: src.built }] });
     const info = (await w).opened[0], ready = info.snaps.filter(s => /^ready\.m\d+\.c\d+(\.[ab])?$/.test(s)).pop(), m = ready?.match(/m(\d+)\.c(\d+)/);
-    conf = { mem: m ? +m[1] : mem, cpu: m ? +m[2] : +'1', ready, persistent: info.persistent, slot: /\.a$/.test(ready) ? 0 : 1 };
+    conf = { name: src.name, mem: m ? +m[1] : mem, cpu: m ? +m[2] : +'1', ready, persistent: info.persistent, slot: /\.a$/.test(ready) ? 0 : 1 };
     say('Загружаю движок…', true);
     const bin = async n => { const r = await fetch(n); if (!r.ok) throw Error('нет файла ' + n); return new Uint8Array(await r.arrayBuffer()) };
     const names = ['bios-256k.bin', 'vgabios-stdvga.bin', 'kvmvapic.bin'], bios = await Promise.all(names.map(n => bin('bios/' + n)));
@@ -126,10 +126,13 @@ async function save() { // пишем по очереди в a и b, прошл�
   const ok = S()[st + 5] === 2; if (ok) conf.slot = slot; setTimeout(() => { if (S()[st + 5] > 1) S()[st + 5] = 0 }, 4000); return ok;
 }
 async function finish(src) {
-  const t0 = Date.now(), bar = $('setup'); bar.hidden = false; let last = Date.now();
+  // первый снимок почти сразу: к нему безопасно вернуться, если вкладка закроется в первые минуты
+  const t0 = Date.now(), bar = $('setup'); bar.hidden = false; let last = Date.now() - 275000, seen = 0, still = 0;
   for (;;) {
     await nap(2000); let txt = ''; try { txt = M.FS.readFile('/com1.log', { encoding: 'utf8' }) } catch {}
+    const S = M.HEAP32, ex = S[st + 8]; still = ex === seen && S[st + 6] && !S[st + 9] ? still + 1 : 0; seen = ex;
     bar.firstChild.textContent = `Windows настраивает себя сама, идёт ${Math.round((Date.now() - t0) / 60000)} мин. Не закрывайте вкладку и не гасите экран.`;
+    bar.lastChild.textContent = still > 20 ? 'Похоже, Windows зависла. Нажмите сюда и пришлите скриншот.' : `${S[st + 9] ? 'Windows ждёт' : 'Процессор работает'}, с диска прочитано ${ctl[6]} МБ, записано ${ctl[7]} МБ. Чёрный экран может держаться несколько минут.`;
     if (txt.includes('READY')) break;
     if (Date.now() - last > 300000) { await save(); last = Date.now() }
   }
@@ -219,6 +222,15 @@ cv.onpointerup = cv.onpointercancel = e => {
   if (hold) { clearTimeout(hold); hold = 0; push(EV.BTN, 0, 1); setTimeout(() => push(EV.BTN, 0, 0), 50) } else if (down) { push(EV.BTN, 0, 0); down = false }
 };
 cv.oncontextmenu = e => e.preventDefault(); cv.addEventListener('wheel', e => { e.preventDefault(); push(EV.WHEEL, e.deltaY < 0 ? -1 : 1) }, { passive: false });
+
+/* ---------- сведения для скриншота: касание строки состояния ---------- */
+const VERSION = '4';
+const hex = v => (v >>> 0).toString(16).padStart(8, '0');
+function details() {
+  const S = M?.HEAP32, w = $('info'); if (!S) return; w.hidden = !w.hidden; if (w.hidden) return;
+  const show = () => { if (w.hidden) return; w.textContent = `Версия страницы: ${VERSION}\nСистема: ${conf.name}, память ${conf.mem} МБ\nСнимок при запуске: ${conf.ready || 'нет'}\nЭкран: ${S[st + 1]}×${S[st + 2]}, кадров ${S[st + 4]}\nВыполнено блоков: ${S[st + 8] >>> 0}\nПроцессор: ${S[st + 6] ? S[st + 9] ? 'ждёт' : 'работает' : 'на паузе'}, адрес ${hex(S[st + 11])}${hex(S[st + 10])}\nПамять движка: ${S[st + 7]} МБ\nДиск: прочитано ${ctl[6]} МБ, записано ${ctl[7]} МБ${ctl[3] ? ', ошибка записи' : ''}\n${(self.qlog || []).slice(-6).join('\n')}`; setTimeout(show, 1000) }; show();
+}
+$('setup').onclick = $('stat').onclick = $('info').onclick = details; $('ver').textContent = 'Версия ' + VERSION;
 
 /* ---------- кнопки ---------- */
 $('cad').onclick = () => { tap(0x1d, 0x38, 0xd3); toast('Ctrl+Alt+Del') }; $('win').onclick = () => tap(0xdb);

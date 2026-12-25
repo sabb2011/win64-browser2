@@ -1961,7 +1961,7 @@ index 7a24a24..b1bb9d6 100644
          return -1;
      }
 diff --git a/tcg/wasm32.c b/tcg/wasm32.c
-index d60ce4b..988d45c 100644
+index d60ce4b..71b9d08 100644
 --- a/tcg/wasm32.c
 +++ b/tcg/wasm32.c
 @@ -28,8 +28,11 @@
@@ -2132,20 +2132,19 @@ index d60ce4b..988d45c 100644
 -}
 -
 -static void inc_instance_local()
-+static bool can_add_instance(void)
- {
+-{
 -    instance_running_local++;
 -    instance_alive_local++;
-+    return instance_running_local < wasm_max;
- }
- 
+-}
+-
 -static int instance_pending_gc_local()
 -{
 -    return (instance_alive_local - instance_running_local);
 -}
 -
 -static void check_instance_garbage_collected()
--{
++static bool can_add_instance(void)
+ {
 -    if (instance_garbage_collected_local > 0) {
 -        if (instance_garbage_collected_local > instance_pending_gc_local()) {
 -            printf("unexpected number of removed instances %d > %d",
@@ -2156,8 +2155,9 @@ index d60ce4b..988d45c 100644
 -        instance_alive_local -= instance_garbage_collected_local;
 -        instance_garbage_collected_local = 0;
 -    }
--}
--
++    return instance_running_local < wasm_max;
+ }
+ 
 -static void remove_instance_running_local()
 +/*
 + * Never wait for the browser to collect what was dropped: that can take minutes, all of
@@ -2194,9 +2194,27 @@ index d60ce4b..988d45c 100644
  
  }
  
-@@ -196,11 +214,11 @@ __thread int exec_cnt = MAX_EXEC_NUM;
+@@ -193,14 +211,29 @@ static int get_instance_running_local(void *tb_ptr)
+ 
+ #define MAX_EXEC_NUM 50000
+ __thread int exec_cnt = MAX_EXEC_NUM;
++/* For the page: how much was executed, where the CPU is and whether it sleeps. */
++static uint32_t exec_total;
++void webpc_cpu_info(int *out)
++{
++    CPUState *cpu = first_cpu;
++    if (cpu) {
++        CPUX86State *env = cpu_env(cpu);
++        out[0] = exec_total;
++        out[1] = cpu->halted;
++        out[2] = (int)env->eip;
++        out[3] = (int)(env->eip >> 32);
++    }
++}
++
  static inline void trysleep()
  {
++    exec_total++;
      if (--exec_cnt == 0) {
 -        if (!can_add_instance()) {
 -            emscripten_sleep(0); // return to the browser main loop
@@ -2210,7 +2228,7 @@ index d60ce4b..988d45c 100644
      }
  }
  
-@@ -238,11 +256,7 @@ EM_JS(void, init_wasm32_js, (int tb_ptr_ptr, int cur_core_num, int to_remove_ins
+@@ -238,11 +271,7 @@ EM_JS(void, init_wasm32_js, (int tb_ptr_ptr, int cur_core_num, int to_remove_ins
              to_remove_instance_idx_ptr: to_remove_instance_idx_ptr,
              instance_garbage_collected_ptr: instance_garbage_collected_ptr,
              inst_gc_registry: new FinalizationRegistry((i) => {
@@ -2223,7 +2241,7 @@ index d60ce4b..988d45c 100644
              })
          };
  });
-@@ -1317,30 +1331,72 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
+@@ -1317,30 +1346,72 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
      }
  }
  
@@ -2546,10 +2564,10 @@ index 0ccb338..fac4f97 100644
  if dbus_display
 diff --git a/ui/webpc.c b/ui/webpc.c
 new file mode 100644
-index 0000000..f07544c
+index 0000000..7d8f91e
 --- /dev/null
 +++ b/ui/webpc.c
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,173 @@
 +/*
 + * webpc: canvas display, input queue and snapshot control for QEMU in a browser.
 + * JS (main browser thread) reads the framebuffer straight from shared memory and
@@ -2575,7 +2593,8 @@ index 0000000..f07544c
 +static unsigned rhead, rtail;
 +
 +/* fb, width, height, stride, frame counter, save state (0 idle, 1 busy, 2 ok, 3 failed), running */
-+static int state[8];
++static int state[12]; /* 8..11: see webpc_cpu_info() */
++void webpc_cpu_info(int *out);
 +static DisplayChangeListener dcl;
 +static QEMUTimer *timer;
 +
@@ -2672,6 +2691,7 @@ index 0000000..f07544c
 +    }
 +    qatomic_set(&state[6], runstate_is_running());
 +    state[7] = (uint32_t)(uintptr_t)sbrk(0) >> 20;
++    webpc_cpu_info(state + 8);
 +    timer_mod(timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
 +}
 +
