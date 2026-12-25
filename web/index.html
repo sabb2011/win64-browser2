@@ -28,18 +28,49 @@ progress{width:100%;accent-color:var(--sky)}
 #scr{flex:1;min-height:0;display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);place-items:center;overflow:hidden;position:relative}
 canvas{max-width:100%;max-height:100%;object-fit:contain;image-rendering:auto;touch-action:none;outline:0;user-select:none;-webkit-user-select:none}
 #wait{position:absolute;inset:auto 16px 24px;text-align:center;text-shadow:0 1px 3px #000}
-#bar{background:#0a2f52;padding:6px max(8px,env(safe-area-inset-left));display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:14px}
-#bar button{background:#1a4d7c;color:#fff;padding:6px 12px;font-size:14px}
-#stat{margin-inline-start:auto;font-variant-numeric:tabular-nums}
-#kb{position:absolute;opacity:0;left:0;bottom:0;width:1px;height:1px;border:0;font-size:16px}
-input:not([type=file]):not(#kb){font:inherit;font-size:16px;min-height:44px;border:0;border-radius:6px;background:#e3eef7;color:var(--ink);padding:8px 12px;width:100%}
+input:not([type=file]){font:inherit;font-size:16px;min-height:44px;border:0;border-radius:6px;background:#e3eef7;color:var(--ink);padding:8px 12px;width:100%}
 .opt{flex:1 1 220px}.opt select{width:100%}#saved:not(:empty){margin-bottom:26px}
-#setup{position:absolute;inset:0 0 auto;background:#0a2f52;padding:8px 16px;text-align:center;font-size:14px}
-#menu{display:none}
-@media(max-width:760px),(max-height:500px){#menu{display:inline-flex}#bar:not(.open) :is(#snap,#cad,#pause,#off,#stat){display:none}}
-@media(orientation:portrait){#scr{place-items:start center;padding-top:56px}#wait{inset:auto 16px 40%}}
-@media(max-height:500px) and (orientation:landscape){#pc{flex-direction:row}#bar{flex-direction:column;flex-wrap:nowrap;align-items:stretch;overflow-y:auto;padding:6px;width:118px}#bar button{padding:6px 4px;font-size:13px}#stat{margin:0}}
+#setup{background:#0a2f52;padding:8px 16px;text-align:center;font-size:14px}
+svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none}
+#saved button svg{width:20px;height:20px}#saved .go{gap:8px}
+#view{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
+#bar{background:#0a2f52;padding:6px max(6px,env(safe-area-inset-right)) max(6px,env(safe-area-inset-bottom)) max(6px,env(safe-area-inset-left))}
+#tools{display:flex;gap:4px;justify-content:space-between;max-width:560px;margin:auto}
+#tools button{flex:1;max-width:76px;height:46px;padding:0;background:none;color:#dcebf8;border-radius:10px;touch-action:manipulation}
+#tools button:active,#tools .on{background:#1f5c93;color:#fff}#tools .sure{background:#b3261e;color:#fff}
+#stat{display:block;text-align:center;font-size:13px;line-height:18px;color:#a9c6df;font-variant-numeric:tabular-nums}
+#toast{position:absolute;z-index:3;top:14px;left:50%;transform:translateX(-50%);background:#0a2f52;color:#fff;padding:8px 16px;border-radius:20px;font-size:14px;max-width:90%;text-align:center;opacity:0;transition:opacity .15s;pointer-events:none}
+#toast.on{opacity:1}
+#keys{background:#12181f;padding:6px 4px;display:grid;gap:5px;touch-action:none;user-select:none;-webkit-user-select:none}
+#keys div{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:5px 4px}
+#keys button{grid-column:span 2;height:44px;min-height:0;padding:0;border-radius:6px;background:#3a444f;color:#fff;font-size:17px;line-height:1;position:relative;box-shadow:0 1px 0 #0008;touch-action:none}
+#keys .f{background:#232b34;font-size:13px}#keys svg{width:20px;height:20px}
+#keys .s{font-size:clamp(11px,2.9vw,13px)}#keys .w3{grid-column:span 3}#keys .sp{grid-column:span 10}
+#keys small{position:absolute;right:3px;bottom:3px;font-size:13px;color:#ffc83d}#keys .two b{position:absolute;left:5px;top:5px;font-weight:400}
+#keys .down{background:#5b6b7b}#keys .arm{background:#1f6fb5;color:#fff}#keys .lock{background:#ffc83d;color:#12181f}
+@media(orientation:portrait){#scr{place-items:start center}#wait{inset:auto 16px 40%}}
+@media(max-height:500px) and (orientation:landscape){#pc{flex-direction:row}#bar{padding:4px max(4px,env(safe-area-inset-right)) 4px 4px;overflow-y:auto}#tools{flex-direction:column;height:100%;justify-content:space-evenly}#tools button{flex:0 1 46px;width:54px}#stat{display:none}
+#keys{position:absolute;inset:auto 0 0;background:#12181fb8;gap:3px;padding:4px}#keys div{gap:3px}#keys button{height:31px;font-size:15px;opacity:.88}#keys small{bottom:1px;font-size:13px}#keys .two b{top:2px}}
+@media(prefers-reduced-motion:reduce){#toast{transition:none}}
 </style></head><body>
+<svg hidden><defs>
+<symbol id="i-kb" viewBox="0 0 24 24"><rect x="2" y="5.5" width="20" height="13" rx="2.5"/><path d="M6 9.5h.01M9 9.5h.01M12 9.5h.01M15 9.5h.01M18 9.5h.01M6 12.5h.01M9 12.5h.01M12 12.5h.01M15 12.5h.01M18 12.5h.01M8 15.5h8"/></symbol>
+<symbol id="i-win" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 5.6 10.6 4.5v7H3zM11.6 4.4 21 3v8.5h-9.4zM3 12.5h7.6v7L3 18.4zM11.6 12.5H21V21l-9.4-1.4z"/></symbol>
+<symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+<symbol id="i-unfull" viewBox="0 0 24 24"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></symbol>
+<symbol id="i-snap" viewBox="0 0 24 24"><path d="M4 7.5h3.5L9 5h6l1.5 2.5H20a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.500 18V9A1.500 1.500 0 0 1 4 7.500z"/><circle cx="12" cy="13" r="3.7"/></symbol>
+<symbol id="i-cad" viewBox="0 0 24 24"><rect x="4.500" y="10.500" width="15" height="10" rx="2"/><path d="M8 10.500V7.500a4 4 0 0 1 8 0v3M12 14.500v2.500"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="3" d="M8.500 5.500v13M15.500 5.500v13"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7.500 5v14l11-7z"/></symbol>
+<symbol id="i-off" viewBox="0 0 24 24"><path d="M12 3v8.500M6.800 6.600a7.700 7.700 0 1 0 10.400 0"/></symbol>
+<symbol id="i-del" viewBox="0 0 24 24"><path d="M4 7h16M9.500 7V4.500h5V7M6 7l1 13h10l1-13M10 11v5.500M14 11v5.500"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="M8.500 5.500H20a1.500 1.500 0 0 1 1.500 1.500v10a1.500 1.500 0 0 1-1.500 1.500H8.500L2.500 12zM11.500 9.500l5 5M16.500 9.500l-5 5"/></symbol>
+<symbol id="i-enter" viewBox="0 0 24 24"><path d="M20 5v7.500H5M9 8.500l-4 4 4 4"/></symbol>
+<symbol id="i-shift" viewBox="0 0 24 24"><path d="M12 4 4 12.500h4.500V19h7v-6.500H20z"/></symbol>
+<symbol id="i-lang" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3.500 6 3.500 9s-.5 6-3.500 9c-3-3-3.500-6-3.500-9S9 6 12 3z"/></symbol>
+<symbol id="i-tab" viewBox="0 0 24 24"><path d="M3 12h14M12.500 7.500 17 12l-4.500 4.500M20.500 6v12"/></symbol>
+<symbol id="i-l" viewBox="0 0 24 24"><path d="M14.500 6l-6 6 6 6"/></symbol><symbol id="i-r" viewBox="0 0 24 24"><path d="M9.500 6l6 6-6 6"/></symbol><symbol id="i-u" viewBox="0 0 24 24"><path d="M6 14.500l6-6 6 6"/></symbol><symbol id="i-d" viewBox="0 0 24 24"><path d="M6 9.500l6 6 6-6"/></symbol>
+</defs></svg>
 <main id="home">
 <header><h1>64-битная Windows в вашем телефоне</h1><p>Выберите установочный ISO, например Windows 7 x64. Страница сама разложит систему на диск и откроет рабочий стол, без установщика и без других программ.</p></header>
 <section id="drop"><div id="saved"></div>
@@ -50,6 +81,8 @@ input:not([type=file]):not(#kb){font:inherit;font-size:16px;min-height:44px;bord
 <div class="row"><button class="go" id="make">Подготовить Windows</button></div><p>Распаковка занимает минуты. Потом Windows один раз настраивает себя, на телефоне это может идти несколько часов. Поставьте телефон на зарядку и не закрывайте вкладку.</p></div>
 <div class="row" id="act" hidden><button class="go" id="run">Запустить</button><button class="alt" id="keep">Сохранить в браузере и запустить</button></div></section>
 </main>
-<section id="pc" hidden><div id="scr"><canvas id="c" width="720" height="400" tabindex="0" aria-label="Экран Windows"></canvas><div id="wait"></div><div id="setup" role="status" hidden><span> </span></div><input id="kb" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Ввод с клавиатуры"></div>
-<nav id="bar"><button id="kbb">Клавиатура</button><button id="win">Пуск</button><button id="full">Весь экран</button><button id="menu">Ещё</button><button id="snap">Сделать снимок</button><button id="cad">Ctrl+Alt+Del</button><button id="pause">Пауза</button><button id="off">Выйти</button><span id="stat"></span></nav></section>
+<section id="pc" hidden><div id="view"><div id="setup" role="status" hidden><span> </span></div>
+<div id="scr"><canvas id="c" width="720" height="400" tabindex="0" aria-label="Экран Windows"></canvas><div id="wait"></div><div id="toast" role="status"></div></div>
+<div id="keys" role="group" aria-label="Клавиатура" hidden></div></div>
+<nav id="bar"><div id="tools"><button id="kbb" aria-label="Клавиатура" title="Клавиатура"><svg><use href="#i-kb"/></svg></button><button id="win" aria-label="Пуск" title="Пуск"><svg><use href="#i-win"/></svg></button><button id="cad" aria-label="Ctrl+Alt+Del" title="Ctrl+Alt+Del"><svg><use href="#i-cad"/></svg></button><button id="snap" aria-label="Сделать снимок" title="Сделать снимок"><svg><use href="#i-snap"/></svg></button><button id="pause" aria-label="Пауза" title="Пауза"><svg><use href="#i-pause"/></svg></button><button id="full" aria-label="Весь экран" title="Весь экран"><svg><use href="#i-full"/></svg></button><button id="off" aria-label="Выйти" title="Выйти"><svg><use href="#i-off"/></svg></button></div><span id="stat"></span></nav></section>
 <script type="module" src="app.js"></script></body></html>
