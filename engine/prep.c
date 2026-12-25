@@ -15,8 +15,20 @@ static enum wimlib_progress_status prog(enum wimlib_progress_msg m, union wimlib
     return WIMLIB_PROGRESS_STATUS_CONTINUE;
 }
 static int fail(const char *w, int r) { EM_ASM({ Module.fail = UTF8ToString($0) + ': ' + UTF8ToString($1) }, w, wimlib_get_error_string(r)); return r; }
+/* Достаёт из образа загрузчик и файлы, подпись которых проверяется при загрузке. */
+EMSCRIPTEN_KEEPALIVE int prep_boot_files(int idx)
+{
+    static const char *const f[] = { "/Windows/Boot/PCAT/bootmgr", "/Windows/System32/winload.exe", "/Windows/System32/ntoskrnl.exe" };
+    WIMStruct *w; int r = wimlib_open_wim("/install.wim", 0, &w), bad = 0;
+    if (r) return fail("install.wim", r);
+    for (int i = 0; i < 3; i++)
+        if (wimlib_extract_paths(w, idx, "/x", f + i, 1, WIMLIB_EXTRACT_FLAG_NO_ACLS | WIMLIB_EXTRACT_FLAG_NO_ATTRIBUTES | WIMLIB_EXTRACT_FLAG_NO_PRESERVE_DIR_STRUCTURE)) bad++;
+    wimlib_free(w);
+    return bad;
+}
 EMSCRIPTEN_KEEPALIVE int prep_info(void)
 {
+    wimlib_global_init(WIMLIB_INIT_FLAG_DEFAULT_CASE_INSENSITIVE);
     WIMStruct *w; struct wimlib_wim_info in; int r = wimlib_open_wim("/install.wim", 0, &w);
     if (r) return fail("install.wim", r);
     wimlib_get_wim_info(w, &in);

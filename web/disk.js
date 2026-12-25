@@ -214,6 +214,22 @@ function makeQcow(d, virt) {
 const xml = s => s.replace(/[<>&"']/g, c => `&#${c.charCodeAt(0)};`);
 const COMP = 'processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"';
 
+/* Подпись внутри exe: хеш файла (без самой подписи и контрольной суммы) должен лежать в блоке сертификата.
+   Возвращает 'ok', 'changed' (файл правили после подписания) или 'none' (подписи нет). */
+async function signature(f) {
+  const v = new DataView(f.buffer, f.byteOffset, f.length), pe = v.getUint32(60, true), opt = pe + 24, dir = opt + (v.getUint16(opt, true) === 0x20b ? 144 : 128);
+  const at = v.getUint32(dir, true), n = v.getUint32(dir + 4, true); if (!at || !n || at + n > f.length) return 'none';
+  const body = new Uint8Array(at - 12); body.set(f.subarray(0, opt + 64)); body.set(f.subarray(opt + 68, dir), opt + 64); body.set(f.subarray(dir + 8, at), dir - 4);
+  const cert = f.subarray(at, at + n), has = h => { for (let i = 0; i + h.length <= cert.length; i++) { let k = 0; while (k < h.length && cert[i + k] === h[k]) k++; if (k === h.length) return true } return false };
+  for (const a of ['SHA-1', 'SHA-256']) if (has(new Uint8Array(await crypto.subtle.digest(a, body)))) return 'ok';
+  return 'changed';
+}
+async function bootFiles(M, idx) {
+  M.FS.mkdirTree('/x'); M._prep_boot_files(idx); const g = n => { try { return M.FS.readFile('/x/' + n) } catch { return null } };
+  const bad = []; for (const n of ['winload.exe', 'ntoskrnl.exe']) { const f = g(n), s = f ? await signature(f).catch(() => 'none') : 'none'; if (s !== 'ok') bad.push(n) }
+  return { bootmgr: g('bootmgr'), bad };
+}
+
 async function prepare(o) {
   const d = disks[0]; say('Читаю ISO', 0);
   const [wim, esd, mgr] = udfFind(o.iso, ['sources/install.wim', 'sources/install.esd', 'bootmgr']), img = wim || esd;
@@ -229,11 +245,13 @@ async function prepare(o) {
   const im = M.images.map(i => ({ n: i[0], name: i[6] || i[1], ed: i[2], arch: i[3], lang: i[4] || 'en-US', bytes: +i[5], ver: `${i[7]}.${i[8]}` })).filter(i => i.arch === '9');
   if (!im.length) throw Error('это 32-битная Windows, нужен 64-битный ISO');
   const want = ['professional', 'ultimate', 'enterprise', 'home', 'standard'], pick = im.find(i => i.n === o.edition) || [...im].sort((a, b) => { const r = i => { const k = want.findIndex(w => (i.name + i.ed).toLowerCase().includes(w)); return k < 0 ? 9 : k }; return r(a) - r(b) })[0];
-  if (o.list) { postMessage({ images: im, best: pick.n }); return }
+  const boot = await bootFiles(M, pick.n);
+  if (o.list) { postMessage({ images: im, best: pick.n, bad: boot.bad }); return }
   const virt = 24 * 2 ** 30, H = makeQcow(d, virt), at = H + 2 ** 20;
   FS.mkdirTree('/add/Boot'); FS.mkdirTree('/add/Windows/Panther'); FS.mkdirTree('/add/Windows/Setup/Scripts');
   const get = async n => new Uint8Array(await (await fetch('boot/' + n)).arrayBuffer());
-  FS.writeFile('/add/bootmgr', mgr.bytes()); FS.writeFile('/add/Boot/BCD', await get('BCD')); FS.writeFile('/add/Windows/Panther/unattend.xml', new TextDecoder().decode(await get('unattend.xml')).replaceAll('@C>', COMP + '>').replace('@KEY', o.key ? `<ProductKey>${xml(o.key)}</ProductKey>` : '').replace('@LANG', xml(pick.lang))); FS.writeFile('/add/Windows/Setup/Scripts/tune.cmd', await get('tune.cmd'));
+  // загрузчик той же версии, что и сама Windows (как делает bcdboot): из корня ISO он бывает старее и не признаёт новую подпись winload.exe
+  FS.writeFile('/add/bootmgr', boot.bootmgr || mgr.bytes()); FS.writeFile('/add/Boot/BCD', await get('BCD')); FS.writeFile('/add/Windows/Panther/unattend.xml', new TextDecoder().decode(await get('unattend.xml')).replaceAll('@C>', COMP + '>').replace('@KEY', o.key ? `<ProductKey>${xml(o.key)}</ProductKey>` : '').replace('@LANG', xml(pick.lang))); FS.writeFile('/add/Windows/Setup/Scripts/tune.cmd', await get('tune.cmd'));
   file('/vol', virt - 2 ** 21, (b, a, n, pos) => { U8 = b; d.read(at + pos, n, a) }, (b, a, n, pos) => { U8 = b; d.write(at + pos, n, a); if (d.dirty.size * CH > DIRTY_MAX) { d.commit(); if (d.fail) throw Error('кончилось место') } });
   say('Форматирую диск', 0);
   let r; try { r = M._prep_apply(pick.n) } catch (e) { throw d.fail ? Error('в браузере не хватило места: освободите память телефона') : e }

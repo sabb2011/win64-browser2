@@ -65,7 +65,8 @@ async function prepareUi(f) {
   try {
     await ask(w, openMsg({ built: true })); const r = await ask(w, { prepare: { iso: f, list: true } });
     $('ed').replaceChildren(...r.images.map(i => new Option(i.name + ' (' + i.lang + ')', i.n, false, i.n === r.best))); $('ed').value = r.best;
-    say(`${f.name}, ${gb(f.size)}`, true); $('iso').hidden = false;
+    if (r.bad.length) say(`Этот ISO изменён: у файла ${r.bad.join(' и ')} не сходится подпись Microsoft. Скорее всего, это пересборка, и Windows из неё не загрузится. Нужен оригинальный образ.`); else say(`${f.name}, ${gb(f.size)}. Подпись Microsoft в порядке.`, true);
+    $('iso').hidden = false;
   } catch (e) { say('Не подходит: ' + e.message + '.') }
   w.terminate(); busy(false);
 }
