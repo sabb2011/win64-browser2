@@ -1,0 +1,2970 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index c938eb9..6a4af14 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -183,7 +183,7 @@ static bool tb_lookup_cmp(const void *p, const void *d)
+     const TranslationBlock *tb = p;
+     const struct tb_desc *desc = d;
+ 
+-    if ((tb_cflags(tb) & CF_PCREL || tb->pc == desc->pc) &&
++    if (tb->pc == desc->pc &&
+         tb_page_addr0(tb) == desc->page_addr0 &&
+         tb->cs_base == desc->cs_base &&
+         tb->flags == desc->flags &&
+@@ -233,7 +233,7 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, vaddr pc,
+         return NULL;
+     }
+     desc.page_addr0 = phys_pc;
+-    h = tb_hash_func(phys_pc, (cflags & CF_PCREL ? 0 : pc),
++    h = tb_hash_func(phys_pc, pc,
+                      flags, cs_base, cflags);
+     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
+ }
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 6867d8d..af19800 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -47,7 +47,7 @@ static bool tb_cmp(const void *ap, const void *bp)
+     const TranslationBlock *a = ap;
+     const TranslationBlock *b = bp;
+ 
+-    return ((tb_cflags(a) & CF_PCREL || a->pc == b->pc) &&
++    return (a->pc == b->pc &&
+             a->cs_base == b->cs_base &&
+             a->flags == b->flags &&
+             (tb_cflags(a) & ~CF_INVALID) == (tb_cflags(b) & ~CF_INVALID) &&
+@@ -924,7 +924,7 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+ 
+     /* remove the TB from the hash list */
+     phys_pc = tb_page_addr0(tb);
+-    h = tb_hash_func(phys_pc, (orig_cflags & CF_PCREL ? 0 : tb->pc),
++    h = tb_hash_func(phys_pc, tb->pc,
+                      tb->flags, tb->cs_base, orig_cflags);
+     if (!qht_remove(&tb_ctx.htable, tb, h)) {
+         return;
+@@ -991,7 +991,7 @@ TranslationBlock *tb_link_page(TranslationBlock *tb)
+     tb_record(tb);
+ 
+     /* add in the hash table */
+-    h = tb_hash_func(tb_page_addr0(tb), (tb->cflags & CF_PCREL ? 0 : tb->pc),
++    h = tb_hash_func(tb_page_addr0(tb), tb->pc,
+                      tb->flags, tb->cs_base, tb->cflags);
+     qht_insert(&tb_ctx.htable, tb, h, &existing_tb);
+ 
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 79a88f5..a66c1f2 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -327,9 +327,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+ 
+     gen_code_buf = tcg_ctx->code_gen_ptr;
+     tb->tc.ptr = tcg_splitwx_to_rx(gen_code_buf);
+-    if (!(cflags & CF_PCREL)) {
+-        tb->pc = pc;
+-    }
++    tb->pc = pc;
+     tb->cs_base = cs_base;
+     tb->flags = flags;
+     tb->cflags = cflags;
+@@ -669,7 +667,7 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+         return;
+     }
+ 
+-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-        qatomic_set(&jc->array[i].tb, NULL);
+-    }
++    /* Aligned word stores do not tear; one fill instead of 4096 atomic exchanges. */
++    memset(jc->array, 0, sizeof(jc->array));
++    smp_wmb();
+ }
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 38c3400..cb666f2 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -18,6 +18,13 @@
+ 
+ static void set_can_do_io(DisasContextBase *db, bool val)
+ {
++    /*
++     * Only icount needs I/O to be the last insn of a TB. Enforcing it costs a longjmp
++     * per device access, which under Emscripten is a JS exception.
++     */
++    if (!(tb_cflags(db->tb) & CF_USE_ICOUNT)) {
++        return;
++    }
+     if (db->saved_can_do_io != val) {
+         db->saved_can_do_io = val;
+ 
+diff --git a/block/blkio.c b/block/blkio.c
+index 0a0a6c0..bc2f217 100644
+--- a/block/blkio.c
++++ b/block/blkio.c
+@@ -68,7 +68,7 @@ typedef struct {
+     CoQueue bounce_available;
+ 
+     /* The value of the "mem-region-alignment" property */
+-    size_t mem_region_alignment;
++    uint64_t mem_region_alignment;
+ 
+     /* Can we skip adding/deleting blkio_mem_regions? */
+     bool needs_mem_regions;
+diff --git a/block/blklogwrites.c b/block/blklogwrites.c
+index 3678f6c..84e03f3 100644
+--- a/block/blklogwrites.c
++++ b/block/blklogwrites.c
+@@ -328,22 +328,39 @@ static void coroutine_fn GRAPH_RDLOCK
+ blk_log_writes_co_do_log(BlkLogWritesLogReq *lr)
+ {
+     BDRVBlkLogWritesState *s = lr->bs->opaque;
+-    uint64_t cur_log_offset = s->cur_log_sector << s->sectorbits;
+ 
+-    s->nr_entries++;
+-    s->cur_log_sector +=
+-            ROUND_UP(lr->qiov->size, s->sectorsize) >> s->sectorbits;
++    /*
++     * Determine the offsets and sizes of different parts of the entry, and
++     * update the state of the driver.
++     *
++     * This needs to be done in one go, before any actual I/O is done, as the
++     * log entry may have to be written in two parts, and the state of the
++     * driver may be modified by other driver operations while waiting for the
++     * I/O to complete.
++     */
++    const uint64_t entry_start_sector = s->cur_log_sector;
++    const uint64_t entry_offset = entry_start_sector << s->sectorbits;
++    const uint64_t qiov_aligned_size = ROUND_UP(lr->qiov->size, s->sectorsize);
++    const uint64_t entry_aligned_size = qiov_aligned_size +
++        ROUND_UP(lr->zero_size, s->sectorsize);
++    const uint64_t entry_nr_sectors = entry_aligned_size >> s->sectorbits;
+ 
+-    lr->log_ret = bdrv_co_pwritev(s->log_file, cur_log_offset, lr->qiov->size,
++    s->nr_entries++;
++    s->cur_log_sector += entry_nr_sectors;
++
++    /*
++     * Write the log entry. Note that if this is a "write zeroes" operation,
++     * only the entry header is written here, with the zeroing being done
++     * separately below.
++     */
++    lr->log_ret = bdrv_co_pwritev(s->log_file, entry_offset, lr->qiov->size,
+                                   lr->qiov, 0);
+ 
+     /* Logging for the "write zeroes" operation */
+     if (lr->log_ret == 0 && lr->zero_size) {
+-        cur_log_offset = s->cur_log_sector << s->sectorbits;
+-        s->cur_log_sector +=
+-                ROUND_UP(lr->zero_size, s->sectorsize) >> s->sectorbits;
++        const uint64_t zeroes_offset = entry_offset + qiov_aligned_size;
+ 
+-        lr->log_ret = bdrv_co_pwrite_zeroes(s->log_file, cur_log_offset,
++        lr->log_ret = bdrv_co_pwrite_zeroes(s->log_file, zeroes_offset,
+                                             lr->zero_size, 0);
+     }
+ 
+diff --git a/block/io.c b/block/io.c
+index 7e62fab..d202987 100644
+--- a/block/io.c
++++ b/block/io.c
+@@ -2619,6 +2619,16 @@ bdrv_co_do_block_status(BlockDriverState *bs, bool want_zero,
+                 ret |= (ret2 & BDRV_BLOCK_ZERO);
+             }
+         }
++
++        /*
++         * Now that the recursive search was done, clear the flag. Otherwise,
++         * with more complicated block graphs like snapshot-access ->
++         * copy-before-write -> qcow2, where the return value will be propagated
++         * further up to a parent bdrv_co_do_block_status() call, both the
++         * BDRV_BLOCK_RECURSE and BDRV_BLOCK_ZERO flags would be set, which is
++         * not allowed.
++         */
++        ret &= ~BDRV_BLOCK_RECURSE;
+     }
+ 
+ out:
+diff --git a/block/meson.build b/block/meson.build
+index 59ff6d3..95263c6 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -21,6 +21,7 @@ block_ss.add(files(
+   'mirror.c',
+   'nbd.c',
+   'null.c',
++  'webfile.c',
+   'preallocate.c',
+   'progress_meter.c',
+   'qapi.c',
+diff --git a/block/snapshot.c b/block/snapshot.c
+index ec8cf48..c4d40e8 100644
+--- a/block/snapshot.c
++++ b/block/snapshot.c
+@@ -196,8 +196,10 @@ bdrv_snapshot_fallback(BlockDriverState *bs)
+ int bdrv_can_snapshot(BlockDriverState *bs)
+ {
+     BlockDriver *drv = bs->drv;
++
+     GLOBAL_STATE_CODE();
+-    if (!drv || !bdrv_is_inserted(bs) || bdrv_is_read_only(bs)) {
++
++    if (!drv || !bdrv_is_inserted(bs) || !bdrv_is_writable(bs)) {
+         return 0;
+     }
+ 
+diff --git a/block/webfile.c b/block/webfile.c
+new file mode 100644
+index 0000000..ae0ae2b
+--- /dev/null
++++ b/block/webfile.c
+@@ -0,0 +1,224 @@
++/*
++ * webfile: protocol driver whose storage lives in JS (a File/Blob plus an overlay).
++ * Requests go through a ring in shared memory to one disk worker (disk.js), which keeps
++ * a large RAM cache, reads ahead and writes back in the background. The page's main thread
++ * takes no part, so disk traffic and drawing do not slow each other down.
++ * Filename: webfile:<number of the disk in the disk worker>
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/qmp/qdict.h"
++#include "qemu/cutils.h"
++#include "qemu/module.h"
++#include "qemu/option.h"
++#include "block/block_int.h"
++#include "block/aio.h"
++#include "qemu/webfd.h"
++#include "qemu/main-loop.h"
++#include "qemu/event_notifier.h"
++#include "qemu/units.h"
++#include "qemu/atomic.h"
++#include <emscripten.h>
++#include <emscripten/threading.h>
++
++enum { OP_READ, OP_WRITE, OP_FLUSH, OP_TRUNC, OP_SIZE };
++
++typedef struct { int id; int64_t len; } WebState;
++/* Layout is shared with disk.js: op, id, off (f64), len, buf, result (f64), done. */
++typedef struct WebReq {
++    int op, id;
++    double off;
++    int len;
++    void *buf;
++    double result;
++    uint32_t done;
++    Coroutine *co;
++    QSIMPLEQ_ENTRY(WebReq) next;
++} WebReq;
++QEMU_BUILD_BUG_ON(offsetof(WebReq, done) != 32);
++
++#define SLOTS 256
++/* Request ring read by the disk worker: head (futex), tail, completion flag and wakeup counter
++ * of the main loop, slots. */
++static struct {
++    uint32_t head, tail;
++    uint32_t *flag, *wake;
++    WebReq *slot[SLOTS];
++} ring;
++static EventNotifier done_event;
++static QSIMPLEQ_HEAD(, WebReq) pending = QSIMPLEQ_HEAD_INITIALIZER(pending);
++static pthread_mutex_t ring_lock = PTHREAD_MUTEX_INITIALIZER;
++
++EMSCRIPTEN_KEEPALIVE void *webpc_ring(void) { return &ring; }
++
++static void web_send(WebReq *r)
++{
++    qatomic_set(&r->done, 0);
++    pthread_mutex_lock(&ring_lock);
++    while (ring.head - qatomic_load_acquire(&ring.tail) >= SLOTS) {
++        sched_yield();
++    }
++    ring.slot[ring.head % SLOTS] = r;
++    qatomic_store_release(&ring.head, ring.head + 1);
++    pthread_mutex_unlock(&ring_lock);
++    emscripten_futex_wake(&ring.head, 1);
++}
++
++static int web_result(WebReq *r) { return r->done == 1 ? 0 : -EIO; }
++
++/* Main loop: resume every coroutine whose request the disk worker has finished. */
++static void web_complete(EventNotifier *e)
++{
++    WebReq *r, *n;
++    QSIMPLEQ_HEAD(, WebReq) ready = QSIMPLEQ_HEAD_INITIALIZER(ready);
++
++    event_notifier_test_and_clear(e);
++    QSIMPLEQ_FOREACH_SAFE(r, &pending, next, n) {
++        if (qatomic_load_acquire(&r->done)) {
++            QSIMPLEQ_REMOVE(&pending, r, WebReq, next);
++            QSIMPLEQ_INSERT_TAIL(&ready, r, next);
++        }
++    }
++    while ((r = QSIMPLEQ_FIRST(&ready))) {
++        QSIMPLEQ_REMOVE_HEAD(&ready, next);
++        aio_co_wake(r->co);
++    }
++}
++
++static int coroutine_fn web_submit(BlockDriverState *bs, int op, int64_t off, int len, void *buf)
++{
++    WebState *s = bs->opaque;
++    WebReq r = { .op = op, .id = s->id, .off = off, .len = len, .buf = buf, .co = qemu_coroutine_self() };
++    QSIMPLEQ_INSERT_TAIL(&pending, &r, next);
++    web_send(&r);
++    qemu_coroutine_yield();
++    return web_result(&r);
++}
++
++static QemuOptsList opts_list = {
++    .name = "webfile",
++    .head = QTAILQ_HEAD_INITIALIZER(opts_list.head),
++    .desc = {
++        { .name = "id", .type = QEMU_OPT_NUMBER, .help = "disk number" },
++        { /* end */ }
++    },
++};
++
++static void web_parse(const char *filename, QDict *options, Error **errp)
++{
++    const char *p;
++    if (!strstart(filename, "webfile:", &p)) {
++        error_setg(errp, "webfile: bad name");
++        return;
++    }
++    qdict_put_str(options, "id", p);
++}
++
++static int web_open(BlockDriverState *bs, QDict *options, int flags, Error **errp)
++{
++    WebState *s = bs->opaque;
++    QemuOpts *o = qemu_opts_create(&opts_list, NULL, 0, &error_abort);
++    qemu_opts_absorb_qdict(o, options, &error_abort);
++    s->id = qemu_opt_get_number(o, "id", 0);
++    qemu_opts_del(o);
++    WebReq r = { .op = OP_SIZE, .id = s->id };
++    if (!ring.flag) {
++        event_notifier_init(&done_event, 0);
++        aio_set_event_notifier(qemu_get_aio_context(), &done_event, web_complete, NULL, NULL);
++        ring.wake = &webfd_wake;
++        ring.flag = &webfd_flag[event_notifier_get_fd(&done_event) - WEBFD_BASE];
++    }
++    web_send(&r);
++    while (!qatomic_load_acquire(&r.done)) {
++        emscripten_futex_wait(&r.done, 0, 1000);
++    }
++    if (web_result(&r) < 0) {
++        error_setg(errp, "webfile: no disk %d", s->id);
++        return -ENOENT;
++    }
++    s->len = (int64_t)r.result;
++    bs->supported_write_flags = 0;
++    return 0;
++}
++
++static int64_t coroutine_fn web_getlength(BlockDriverState *bs)
++{
++    return ((WebState *)bs->opaque)->len;
++}
++
++static int coroutine_fn web_preadv(BlockDriverState *bs, int64_t off, int64_t bytes,
++                                   QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    void *b = qiov->niov == 1 ? qiov->iov[0].iov_base : g_malloc(bytes);
++    int ret = web_submit(bs, OP_READ, off, bytes, b);
++    if (qiov->niov != 1) {
++        if (ret >= 0) {
++            qemu_iovec_from_buf(qiov, 0, b, bytes);
++        }
++        g_free(b);
++    }
++    return ret;
++}
++
++static int coroutine_fn web_pwritev(BlockDriverState *bs, int64_t off, int64_t bytes,
++                                    QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    WebState *s = bs->opaque;
++    void *b = qiov->niov == 1 ? qiov->iov[0].iov_base : g_malloc(bytes);
++    if (qiov->niov != 1) {
++        qemu_iovec_to_buf(qiov, 0, b, bytes);
++    }
++    int ret = web_submit(bs, OP_WRITE, off, bytes, b);
++    if (qiov->niov != 1) {
++        g_free(b);
++    }
++    if (ret >= 0) {
++        s->len = MAX(s->len, off + bytes);
++    }
++    return ret;
++}
++
++static int coroutine_fn web_flush(BlockDriverState *bs)
++{
++    return web_submit(bs, OP_FLUSH, 0, 0, NULL);
++}
++
++static int coroutine_fn web_truncate(BlockDriverState *bs, int64_t offset, bool exact,
++                                     PreallocMode prealloc, BdrvRequestFlags flags, Error **errp)
++{
++    WebState *s = bs->opaque;
++    int ret = web_submit(bs, OP_TRUNC, offset, 0, NULL);
++    if (ret < 0) {
++        error_setg(errp, "webfile: resize failed");
++        return ret;
++    }
++    s->len = offset;
++    return 0;
++}
++
++static void web_limits(BlockDriverState *bs, Error **errp)
++{
++    bs->bl.request_alignment = 512;
++    bs->bl.max_transfer = 4 * MiB;
++}
++
++static const char *const strong[] = { "id", NULL };
++
++static BlockDriver bdrv_webfile = {
++    .format_name = "webfile",
++    .protocol_name = "webfile",
++    .instance_size = sizeof(WebState),
++    .bdrv_parse_filename = web_parse,
++    .bdrv_file_open = web_open,
++    .bdrv_co_getlength = web_getlength,
++    .bdrv_co_preadv = web_preadv,
++    .bdrv_co_pwritev = web_pwritev,
++    .bdrv_co_flush_to_disk = web_flush,
++    .bdrv_co_truncate = web_truncate,
++    .bdrv_refresh_limits = web_limits,
++    .strong_runtime_opts = strong,
++};
++
++static void web_block_init(void) { bdrv_register(&bdrv_webfile); }
++block_init(web_block_init);
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 8bb7a2c..9f34d0e 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -181,7 +181,7 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
+         memset(&info, 0, sizeof(info));
+         ret = virgl_renderer_resource_get_info(ss.resource_id, &info);
+ #endif
+-        if (ret == -1) {
++        if (ret) {
+             qemu_log_mask(LOG_GUEST_ERROR,
+                           "%s: illegal resource specified %d\n",
+                           __func__, ss.resource_id);
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 80db183..1e17834 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1415,7 +1415,7 @@ static void build_acpi0017(Aml *table)
+     aml_append(dev, aml_name_decl("_HID", aml_string("ACPI0017")));
+ 
+     method = aml_method("_STA", 0, AML_NOTSERIALIZED);
+-    aml_append(method, aml_return(aml_int(0x01)));
++    aml_append(method, aml_return(aml_int(0x0B)));
+     aml_append(dev, method);
+     build_cxl_dsm_method(dev);
+ 
+diff --git a/hw/i386/sgx-stub.c b/hw/i386/sgx-stub.c
+index 26833eb..16b1dfd 100644
+--- a/hw/i386/sgx-stub.c
++++ b/hw/i386/sgx-stub.c
+@@ -34,5 +34,5 @@ void pc_machine_init_sgx_epc(PCMachineState *pcms)
+ 
+ bool sgx_epc_get_section(int section_nr, uint64_t *addr, uint64_t *size)
+ {
+-    g_assert_not_reached();
++    return true;
+ }
+diff --git a/hw/intc/Kconfig b/hw/intc/Kconfig
+index 97d550b..2b5b2d2 100644
+--- a/hw/intc/Kconfig
++++ b/hw/intc/Kconfig
+@@ -12,10 +12,6 @@ config IOAPIC
+     bool
+     select I8259
+ 
+-config ARM_GIC
+-    bool
+-    select MSI_NONBROKEN
+-
+ config OPENPIC
+     bool
+     select MSI_NONBROKEN
+@@ -25,14 +21,18 @@ config APIC
+     select MSI_NONBROKEN
+     select I8259
+ 
++config ARM_GIC
++    bool
++    select ARM_GICV3_TCG if TCG
++    select ARM_GIC_KVM if KVM
++    select MSI_NONBROKEN
++
+ config ARM_GICV3_TCG
+     bool
+-    default y
+     depends on ARM_GIC && TCG
+ 
+ config ARM_GIC_KVM
+     bool
+-    default y
+     depends on ARM_GIC && KVM
+ 
+ config XICS
+diff --git a/hw/intc/arm_gicv3_cpuif.c b/hw/intc/arm_gicv3_cpuif.c
+index ab1a005..258dee1 100644
+--- a/hw/intc/arm_gicv3_cpuif.c
++++ b/hw/intc/arm_gicv3_cpuif.c
+@@ -1434,16 +1434,25 @@ static void icv_eoir_write(CPUARMState *env, const ARMCPRegInfo *ri,
+     idx = icv_find_active(cs, irq);
+ 
+     if (idx < 0) {
+-        /* No valid list register corresponding to EOI ID */
+-        icv_increment_eoicount(cs);
++        /*
++         * No valid list register corresponding to EOI ID; if this is a vLPI
++         * not in the list regs then do nothing; otherwise increment EOI count
++         */
++        if (irq < GICV3_LPI_INTID_START) {
++            icv_increment_eoicount(cs);
++        }
+     } else {
+         uint64_t lr = cs->ich_lr_el2[idx];
+         int thisgrp = (lr & ICH_LR_EL2_GROUP) ? GICV3_G1NS : GICV3_G0;
+         int lr_gprio = ich_lr_prio(lr) & icv_gprio_mask(cs, grp);
+ 
+         if (thisgrp == grp && lr_gprio == dropprio) {
+-            if (!icv_eoi_split(env, cs)) {
+-                /* Priority drop and deactivate not split: deactivate irq now */
++            if (!icv_eoi_split(env, cs) || irq >= GICV3_LPI_INTID_START) {
++                /*
++                 * Priority drop and deactivate not split: deactivate irq now.
++                 * LPIs always get their active state cleared immediately
++                 * because no separate deactivate is expected.
++                 */
+                 icv_deactivate_irq(cs, idx);
+             }
+         }
+diff --git a/hw/rtc/pl031.c b/hw/rtc/pl031.c
+index b01d0e7..2f3cd04 100644
+--- a/hw/rtc/pl031.c
++++ b/hw/rtc/pl031.c
+@@ -141,6 +141,7 @@ static void pl031_write(void * opaque, hwaddr offset,
+         g_autofree const char *qom_path = object_get_canonical_path(opaque);
+         struct tm tm;
+ 
++        s->lr = value;
+         s->tick_offset += value - pl031_get_count(s);
+ 
+         qemu_get_timedate(&tm, s->tick_offset);
+diff --git a/hw/usb/bus.c b/hw/usb/bus.c
+index 92d6ed5..4d4c671 100644
+--- a/hw/usb/bus.c
++++ b/hw/usb/bus.c
+@@ -273,13 +273,14 @@ static void usb_qdev_realize(DeviceState *qdev, Error **errp)
+     }
+ 
+     if (dev->pcap_filename) {
+-        int fd = qemu_open_old(dev->pcap_filename, O_CREAT | O_WRONLY | O_TRUNC, 0666);
++        int fd = qemu_open_old(dev->pcap_filename,
++                               O_CREAT | O_WRONLY | O_TRUNC | O_BINARY, 0666);
+         if (fd < 0) {
+             error_setg(errp, "open %s failed", dev->pcap_filename);
+             usb_qdev_unrealize(qdev);
+             return;
+         }
+-        dev->pcap = fdopen(fd, "w");
++        dev->pcap = fdopen(fd, "wb");
+         usb_pcap_init(dev->pcap);
+     }
+ }
+diff --git a/include/block/aio.h b/include/block/aio.h
+index f08b358..795a375 100644
+--- a/include/block/aio.h
++++ b/include/block/aio.h
+@@ -497,9 +497,14 @@ void aio_set_event_notifier(AioContext *ctx,
+                             AioPollFn *io_poll,
+                             EventNotifierHandler *io_poll_ready);
+ 
+-/* Set polling begin/end callbacks for an event notifier that has already been
++/*
++ * Set polling begin/end callbacks for an event notifier that has already been
+  * registered with aio_set_event_notifier.  Do nothing if the event notifier is
+  * not registered.
++ *
++ * Note that if the io_poll_end() callback (or the entire notifier) is removed
++ * during polling, it will not be called, so an io_poll_begin() is not
++ * necessarily always followed by an io_poll_end().
+  */
+ void aio_set_event_notifier_poll(AioContext *ctx,
+                                  EventNotifier *notifier,
+diff --git a/include/hw/cxl/cxl_device.h b/include/hw/cxl/cxl_device.h
+index befb5f8..31d2afc 100644
+--- a/include/hw/cxl/cxl_device.h
++++ b/include/hw/cxl/cxl_device.h
+@@ -202,6 +202,9 @@ typedef struct cxl_device_state {
+         };
+     };
+ 
++    /* Stash the memory device status value */
++    uint64_t memdev_status;
++
+     struct {
+         bool set;
+         uint64_t last_set;
+@@ -353,8 +356,10 @@ static inline void __toggle_media(CXLDeviceState *cxl_dstate, int val)
+ {
+     uint64_t dev_status_reg;
+ 
+-    dev_status_reg = FIELD_DP64(0, CXL_MEM_DEV_STS, MEDIA_STATUS, val);
+-    cxl_dstate->mbox_reg_state64[R_CXL_MEM_DEV_STS] = dev_status_reg;
++    dev_status_reg = cxl_dstate->memdev_status;
++    dev_status_reg = FIELD_DP64(dev_status_reg, CXL_MEM_DEV_STS, MEDIA_STATUS,
++                                val);
++    cxl_dstate->memdev_status = dev_status_reg;
+ }
+ #define cxl_dev_disable_media(cxlds)                    \
+         do { __toggle_media((cxlds), 0x3); } while (0)
+diff --git a/include/hw/elf_ops.h b/include/hw/elf_ops.h
+index 0a5c258..9c35d1b 100644
+--- a/include/hw/elf_ops.h
++++ b/include/hw/elf_ops.h
+@@ -500,7 +500,7 @@ static ssize_t glue(load_elf, SZ)(const char *name, int fd,
+             }
+ 
+             if (data_swab) {
+-                int j;
++                elf_word j;
+                 for (j = 0; j < file_size; j += (1 << data_swab)) {
+                     uint8_t *dp = data + j;
+                     switch (data_swab) {
+diff --git a/include/hw/s390x/s390-pci-bus.h b/include/hw/s390x/s390-pci-bus.h
+index b1bdbea..2c43ea1 100644
+--- a/include/hw/s390x/s390-pci-bus.h
++++ b/include/hw/s390x/s390-pci-bus.h
+@@ -361,6 +361,7 @@ struct S390PCIBusDevice {
+     bool unplug_requested;
+     bool interp;
+     bool forwarding_assist;
++    bool aif;
+     QTAILQ_ENTRY(S390PCIBusDevice) link;
+ };
+ 
+@@ -400,5 +401,6 @@ S390PCIBusDevice *s390_pci_find_dev_by_target(S390pciState *s,
+                                               const char *target);
+ S390PCIBusDevice *s390_pci_find_next_avail_dev(S390pciState *s,
+                                                S390PCIBusDevice *pbdev);
++void s390_pci_ism_reset(void);
+ 
+ #endif
+diff --git a/include/qemu/atomic.h b/include/qemu/atomic.h
+index ec752d6..b88a6d1 100644
+--- a/include/qemu/atomic.h
++++ b/include/qemu/atomic.h
+@@ -127,8 +127,17 @@
+  * no effect on the generated code but not using the atomic primitives
+  * will get flagged by sanitizers as a violation.
+  */
++#ifdef EMSCRIPTEN
++/*
++ * Wasm only has sequentially consistent atomics, so even relaxed ones would compile to
++ * locked instructions. Plain aligned accesses do not tear, which is all "relaxed" asks.
++ */
++#define qatomic_read__nocheck(ptr) \
++    (*(__typeof__(*(ptr)) volatile *)(ptr))
++#else
+ #define qatomic_read__nocheck(ptr) \
+     __atomic_load_n(ptr, __ATOMIC_RELAXED)
++#endif
+ 
+ #define qatomic_read(ptr)                              \
+     ({                                                 \
+@@ -136,8 +145,13 @@
+     qatomic_read__nocheck(ptr);                        \
+     })
+ 
++#ifdef EMSCRIPTEN
++#define qatomic_set__nocheck(ptr, i) \
++    ((void)(*(__typeof__(*(ptr)) volatile *)(ptr) = (i)))
++#else
+ #define qatomic_set__nocheck(ptr, i) \
+     __atomic_store_n(ptr, i, __ATOMIC_RELAXED)
++#endif
+ 
+ #define qatomic_set(ptr, i)  do {                      \
+     /*qemu_build_assert(sizeof(*ptr) <= ATOMIC_REG_SIZE);*/ \
+diff --git a/include/qemu/webfd.h b/include/qemu/webfd.h
+new file mode 100644
+index 0000000..0cca783
+--- /dev/null
++++ b/include/qemu/webfd.h
+@@ -0,0 +1,13 @@
++#ifndef QEMU_WEBFD_H
++#define QEMU_WEBFD_H
++#ifdef EMSCRIPTEN
++/*
++ * Event notifiers in shared memory. Emscripten's pipe() and poll() are proxied to the
++ * browser main thread and poll() never sleeps, so the main loop would spin through it.
++ */
++#define WEBFD_BASE 1000000
++#define WEBFD_MAX 256
++extern uint32_t webfd_flag[WEBFD_MAX], webfd_wake;
++static inline bool is_webfd(int fd) { return fd >= WEBFD_BASE && fd < WEBFD_BASE + WEBFD_MAX; }
++#endif
++#endif
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 8c8bb97..0c92a56 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -412,7 +412,7 @@ typedef struct TCGTemp {
+     unsigned int mem_coherent:1;
+     unsigned int mem_allocated:1;
+     unsigned int temp_allocated:1;
+-    unsigned int temp_subindex:1;
++    unsigned int temp_subindex:2;
+ 
+     int64_t val;
+     struct TCGTemp *mem_base;
+diff --git a/include/ui/rect.h b/include/ui/rect.h
+index 94898f9..68f05d7 100644
+--- a/include/ui/rect.h
++++ b/include/ui/rect.h
+@@ -19,7 +19,7 @@ static inline void qemu_rect_init(QemuRect *rect,
+                                   uint16_t width, uint16_t height)
+ {
+     rect->x = x;
+-    rect->y = x;
++    rect->y = y;
+     rect->width = width;
+     rect->height = height;
+ }
+diff --git a/include/webpc.h b/include/webpc.h
+new file mode 100644
+index 0000000..49c35b6
+--- /dev/null
++++ b/include/webpc.h
+@@ -0,0 +1,4 @@
++#ifndef WEBPC_H
++#define WEBPC_H
++void webpc_init(void);
++#endif
+diff --git a/migration/migration-hmp-cmds.c b/migration/migration-hmp-cmds.c
+index 86ae832..2faa5ca 100644
+--- a/migration/migration-hmp-cmds.c
++++ b/migration/migration-hmp-cmds.c
+@@ -762,7 +762,7 @@ void hmp_migrate(Monitor *mon, const QDict *qdict)
+     bool resume = qdict_get_try_bool(qdict, "resume", false);
+     const char *uri = qdict_get_str(qdict, "uri");
+     Error *err = NULL;
+-    MigrationChannelList *caps = NULL;
++    g_autoptr(MigrationChannelList) caps = NULL;
+     g_autoptr(MigrationChannel) channel = NULL;
+ 
+     if (inc) {
+@@ -787,8 +787,6 @@ void hmp_migrate(Monitor *mon, const QDict *qdict)
+         return;
+     }
+ 
+-    qapi_free_MigrationChannelList(caps);
+-
+     if (!detach) {
+         HMPMigrationStatus *status;
+ 
+diff --git a/migration/migration.c b/migration/migration.c
+index 3ce04b2..982ab85 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -128,11 +128,17 @@ static bool migration_needs_multiple_sockets(void)
+     return migrate_multifd() || migrate_postcopy_preempt();
+ }
+ 
+-static bool transport_supports_multi_channels(SocketAddress *saddr)
++static bool transport_supports_multi_channels(MigrationAddress *addr)
+ {
+-    return saddr->type == SOCKET_ADDRESS_TYPE_INET ||
+-           saddr->type == SOCKET_ADDRESS_TYPE_UNIX ||
+-           saddr->type == SOCKET_ADDRESS_TYPE_VSOCK;
++    if (addr->transport == MIGRATION_ADDRESS_TYPE_SOCKET) {
++        SocketAddress *saddr = &addr->u.socket;
++
++        return saddr->type == SOCKET_ADDRESS_TYPE_INET ||
++               saddr->type == SOCKET_ADDRESS_TYPE_UNIX ||
++               saddr->type == SOCKET_ADDRESS_TYPE_VSOCK;
++    }
++
++    return false;
+ }
+ 
+ static bool
+@@ -140,8 +146,7 @@ migration_channels_and_transport_compatible(MigrationAddress *addr,
+                                             Error **errp)
+ {
+     if (migration_needs_multiple_sockets() &&
+-        (addr->transport == MIGRATION_ADDRESS_TYPE_SOCKET) &&
+-        !transport_supports_multi_channels(&addr->u.socket)) {
++        !transport_supports_multi_channels(addr)) {
+         error_setg(errp, "Migration requires multi-channel URIs (e.g. tcp)");
+         return false;
+     }
+@@ -650,6 +655,7 @@ static void process_incoming_migration_bh(void *opaque)
+                       MIGRATION_STATUS_COMPLETED);
+     qemu_bh_delete(mis->bh);
+     migration_incoming_state_destroy();
++    object_unref(OBJECT(migrate_get_current()));
+ }
+ 
+ static void coroutine_fn
+@@ -708,6 +714,7 @@ process_incoming_migration_co(void *opaque)
+     }
+ 
+     mis->bh = qemu_bh_new(process_incoming_migration_bh, mis);
++    object_ref(OBJECT(migrate_get_current()));
+     qemu_bh_schedule(mis->bh);
+     return;
+ fail:
+diff --git a/migration/rdma.c b/migration/rdma.c
+index 04debab..4141c0b 100644
+--- a/migration/rdma.c
++++ b/migration/rdma.c
+@@ -238,6 +238,7 @@ static const char *control_desc(unsigned int rdma_control)
+     return strs[rdma_control];
+ }
+ 
++#if !defined(htonll)
+ static uint64_t htonll(uint64_t v)
+ {
+     union { uint32_t lv[2]; uint64_t llv; } u;
+@@ -245,13 +246,16 @@ static uint64_t htonll(uint64_t v)
+     u.lv[1] = htonl(v & 0xFFFFFFFFULL);
+     return u.llv;
+ }
++#endif
+ 
++#if !defined(ntohll)
+ static uint64_t ntohll(uint64_t v)
+ {
+     union { uint32_t lv[2]; uint64_t llv; } u;
+     u.llv = v;
+     return ((uint64_t)ntohl(u.lv[0]) << 32) | (uint64_t) ntohl(u.lv[1]);
+ }
++#endif
+ 
+ static void dest_block_to_network(RDMADestBlock *db)
+ {
+diff --git a/system/vl.c b/system/vl.c
+index 2bcd9ef..0facd12 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "webpc.h"
+ #include "qemu/help-texts.h"
+ #include "qemu/datadir.h"
+ #include "qemu/units.h"
+@@ -892,7 +893,7 @@ static void help(int exitcode)
+     printf("\nDuring emulation, the following keys are useful:\n"
+            "ctrl-alt-f      toggle full screen\n"
+            "ctrl-alt-n      switch to virtual console 'n'\n"
+-           "ctrl-alt        toggle mouse and keyboard grab\n"
++           "ctrl-alt-g      toggle mouse and keyboard grab\n"
+            "\n"
+            "When using -nographic, press 'ctrl-a h' to get some help.\n"
+            "\n"
+@@ -1440,18 +1441,22 @@ static void qemu_create_default_devices(void)
+ static int serial_parse(const char *devname)
+ {
+     int index = num_serial_hds;
+-    char label[32];
+ 
+-    if (strcmp(devname, "none") == 0)
+-        return 0;
+-    snprintf(label, sizeof(label), "serial%d", index);
+     serial_hds = g_renew(Chardev *, serial_hds, index + 1);
+ 
+-    serial_hds[index] = qemu_chr_new_mux_mon(label, devname, NULL);
+-    if (!serial_hds[index]) {
+-        error_report("could not connect serial device"
+-                     " to character backend '%s'", devname);
+-        return -1;
++    if (strcmp(devname, "none") == 0) {
++        /* Don't allocate a serial device for this index */
++        serial_hds[index] = NULL;
++    } else {
++        char label[32];
++        snprintf(label, sizeof(label), "serial%d", index);
++
++        serial_hds[index] = qemu_chr_new_mux_mon(label, devname, NULL);
++        if (!serial_hds[index]) {
++            error_report("could not connect serial device"
++                         " to character backend '%s'", devname);
++            return -1;
++        }
+     }
+     num_serial_hds++;
+     return 0;
+@@ -2426,6 +2431,10 @@ static void qemu_validate_options(const QDict *machine_opts)
+           }
+     }
+ 
++    if (loadvm && incoming) {
++        error_report("'incoming' and 'loadvm' options are mutually exclusive");
++        exit(EXIT_FAILURE);
++    }
+     if (loadvm && preconfig_requested) {
+         error_report("'preconfig' and 'loadvm' options are "
+                      "mutually exclusive");
+@@ -2592,6 +2601,7 @@ static void qemu_init_displays(void)
+ 
+     /* must be after terminal init, SDL library changes signal handlers */
+     os_setup_signal_handling();
++    webpc_init();
+ 
+     /* init remote displays */
+ #ifdef CONFIG_VNC
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index cd16cb8..a66e5a3 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -6927,6 +6927,8 @@ static void x86_cpu_enable_xsave_components(X86CPU *cpu)
+     if (!(env->features[FEAT_1_ECX] & CPUID_EXT_XSAVE)) {
+         env->features[FEAT_XSAVE_XCR0_LO] = 0;
+         env->features[FEAT_XSAVE_XCR0_HI] = 0;
++        env->features[FEAT_XSAVE_XSS_LO] = 0;
++        env->features[FEAT_XSAVE_XSS_HI] = 0;
+         return;
+     }
+ 
+@@ -6945,9 +6947,9 @@ static void x86_cpu_enable_xsave_components(X86CPU *cpu)
+     }
+ 
+     env->features[FEAT_XSAVE_XCR0_LO] = mask & CPUID_XSTATE_XCR0_MASK;
+-    env->features[FEAT_XSAVE_XCR0_HI] = mask >> 32;
++    env->features[FEAT_XSAVE_XCR0_HI] = (mask & CPUID_XSTATE_XCR0_MASK) >> 32;
+     env->features[FEAT_XSAVE_XSS_LO] = mask & CPUID_XSTATE_XSS_MASK;
+-    env->features[FEAT_XSAVE_XSS_HI] = mask >> 32;
++    env->features[FEAT_XSAVE_XSS_HI] = (mask & CPUID_XSTATE_XSS_MASK) >> 32;
+ }
+ 
+ /***** Steps involved on loading and filtering CPUID data
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index ef987f3..705d925 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2302,6 +2302,12 @@ static inline int cpu_mmu_index(CPUX86State *env, bool ifetch)
+         ? MMU_KNOSMAP_IDX : MMU_KSMAP_IDX;
+ }
+ 
++static inline bool is_mmu_index_32(int mmu_index)
++{
++    assert(mmu_index < MMU_PHYS_IDX);
++    return mmu_index & 1;
++}
++
+ static inline int cpu_mmu_index_kernel(CPUX86State *env)
+ {
+     return !(env->hflags & HF_SMAP_MASK) ? MMU_KNOSMAP_IDX :
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index ac2b04a..39889f2 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -68,6 +68,7 @@ DEF_HELPER_FLAGS_1(single_step, TCG_CALL_NO_WG, noreturn, env)
+ DEF_HELPER_1(rechecking_single_step, void, env)
+ DEF_HELPER_1(cpuid, void, env)
+ DEF_HELPER_FLAGS_1(rdpid, TCG_CALL_NO_WG, tl, env)
++DEF_HELPER_3(rep_bulk, void, env, i32, i32)
+ DEF_HELPER_1(rdtsc, void, env)
+ DEF_HELPER_FLAGS_1(rdpmc, TCG_CALL_NO_WG, noreturn, env)
+ 
+diff --git a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
+index 4ce8055..a0bc9ea 100644
+--- a/target/i386/kvm/kvm.c
++++ b/target/i386/kvm/kvm.c
+@@ -1914,6 +1914,7 @@ int kvm_arch_init_vcpu(CPUState *cs)
+         }
+         case 0x1f:
+             if (env->nr_dies < 2) {
++                cpuid_i--;
+                 break;
+             }
+             /* fallthrough */
+@@ -1954,7 +1955,6 @@ int kvm_arch_init_vcpu(CPUState *cs)
+                 c = &cpuid_data.entries[cpuid_i++];
+             }
+             break;
+-        case 0x7:
+         case 0x12:
+             for (j = 0; ; j++) {
+                 c->function = i;
+@@ -1974,6 +1974,7 @@ int kvm_arch_init_vcpu(CPUState *cs)
+                 c = &cpuid_data.entries[cpuid_i++];
+             }
+             break;
++        case 0x7:
+         case 0x14:
+         case 0x1d:
+         case 0x1e: {
+diff --git a/target/i386/tcg/mem_helper.c b/target/i386/tcg/mem_helper.c
+index 3ef84e9..85eca9a 100644
+--- a/target/i386/tcg/mem_helper.c
++++ b/target/i386/tcg/mem_helper.c
+@@ -55,3 +55,56 @@ void helper_boundl(CPUX86State *env, target_ulong a0, int v)
+         raise_exception_ra(env, EXCP05_BOUND, GETPC());
+     }
+ }
++
++/* Bulk part of REP MOVS / REP STOS in 64-bit mode: handles up to RCX - 1 elements that
++ * lie in plain RAM already mapped with the right access, and leaves the rest to the
++ * element-wise loop. Never faults. */
++void helper_rep_bulk(CPUX86State *env, uint32_t ot, uint32_t movs)
++{
++    int idx = cpu_mmu_index(env, false);
++    target_ulong left = MIN(env->regs[R_ECX] - 1, (target_ulong)65536);
++
++    if (env->df != 1 || left < 8) {
++        return;
++    }
++    while (left) {
++        target_ulong di = env->regs[R_EDI], si = env->regs[R_ESI];
++        target_ulong k = TARGET_PAGE_SIZE - (di & ~TARGET_PAGE_MASK);
++        void *d = NULL, *src = NULL;
++        size_t len;
++
++        if (movs) {
++            k = MIN(k, TARGET_PAGE_SIZE - (si & ~TARGET_PAGE_MASK));
++        }
++        k = MIN(k >> ot, left);
++        if (!k) {
++            break;
++        }
++        len = k << ot;
++        if (movs && (probe_access_flags(env, si, len, MMU_DATA_LOAD, idx, true, &src, 0) || !src)) {
++            break;
++        }
++        if (probe_access_flags(env, di, len, MMU_DATA_STORE, idx, true, &d, 0) || !d) {
++            break;
++        }
++        if (movs) {
++            if ((uintptr_t)d - (uintptr_t)src < len) {
++                break; /* overlapping forward copy repeats a pattern */
++            }
++            memmove(d, src, len);
++            env->regs[R_ESI] += len;
++        } else {
++            uint64_t v = env->regs[R_EAX];
++            if (v == 0 || ot == MO_8) {
++                memset(d, v, len);
++            } else {
++                for (size_t i = 0; i < k; i++) {
++                    memcpy((char *)d + (i << ot), &v, 1 << ot);
++                }
++            }
++        }
++        env->regs[R_EDI] += len;
++        env->regs[R_ECX] -= k;
++        left -= k;
++    }
++}
+diff --git a/target/i386/tcg/sysemu/excp_helper.c b/target/i386/tcg/sysemu/excp_helper.c
+index 5b86f43..e16d3a6 100644
+--- a/target/i386/tcg/sysemu/excp_helper.c
++++ b/target/i386/tcg/sysemu/excp_helper.c
+@@ -134,7 +134,6 @@ static inline bool ptw_setl(const PTETranslate *in, uint32_t old, uint32_t set)
+ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+                           TranslateResult *out, TranslateFault *err)
+ {
+-    const int32_t a20_mask = x86_get_a20_mask(env);
+     const target_ulong addr = in->addr;
+     const int pg_mode = in->pg_mode;
+     const bool is_user = (in->mmu_idx == MMU_USER_IDX);
+@@ -164,8 +163,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+                 /*
+                  * Page table level 5
+                  */
+-                pte_addr = ((in->cr3 & ~0xfff) +
+-                            (((addr >> 48) & 0x1ff) << 3)) & a20_mask;
++                pte_addr = (in->cr3 & ~0xfff) + (((addr >> 48) & 0x1ff) << 3);
+                 if (!ptw_translate(&pte_trans, pte_addr)) {
+                     return false;
+                 }
+@@ -189,8 +187,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+             /*
+              * Page table level 4
+              */
+-            pte_addr = ((pte & PG_ADDRESS_MASK) +
+-                        (((addr >> 39) & 0x1ff) << 3)) & a20_mask;
++            pte_addr = (pte & PG_ADDRESS_MASK) + (((addr >> 39) & 0x1ff) << 3);
+             if (!ptw_translate(&pte_trans, pte_addr)) {
+                 return false;
+             }
+@@ -210,8 +207,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+             /*
+              * Page table level 3
+              */
+-            pte_addr = ((pte & PG_ADDRESS_MASK) +
+-                        (((addr >> 30) & 0x1ff) << 3)) & a20_mask;
++            pte_addr = (pte & PG_ADDRESS_MASK) + (((addr >> 30) & 0x1ff) << 3);
+             if (!ptw_translate(&pte_trans, pte_addr)) {
+                 return false;
+             }
+@@ -238,7 +234,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+             /*
+              * Page table level 3
+              */
+-            pte_addr = ((in->cr3 & ~0x1f) + ((addr >> 27) & 0x18)) & a20_mask;
++            pte_addr = (in->cr3 & 0xffffffe0ULL) + ((addr >> 27) & 0x18);
+             if (!ptw_translate(&pte_trans, pte_addr)) {
+                 return false;
+             }
+@@ -260,8 +256,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+         /*
+          * Page table level 2
+          */
+-        pte_addr = ((pte & PG_ADDRESS_MASK) +
+-                    (((addr >> 21) & 0x1ff) << 3)) & a20_mask;
++        pte_addr = (pte & PG_ADDRESS_MASK) + (((addr >> 21) & 0x1ff) << 3);
+         if (!ptw_translate(&pte_trans, pte_addr)) {
+             return false;
+         }
+@@ -287,8 +282,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+         /*
+          * Page table level 1
+          */
+-        pte_addr = ((pte & PG_ADDRESS_MASK) +
+-                    (((addr >> 12) & 0x1ff) << 3)) & a20_mask;
++        pte_addr = (pte & PG_ADDRESS_MASK) + (((addr >> 12) & 0x1ff) << 3);
+         if (!ptw_translate(&pte_trans, pte_addr)) {
+             return false;
+         }
+@@ -306,7 +300,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+         /*
+          * Page table level 2
+          */
+-        pte_addr = ((in->cr3 & ~0xfff) + ((addr >> 20) & 0xffc)) & a20_mask;
++        pte_addr = (in->cr3 & 0xfffff000ULL) + ((addr >> 20) & 0xffc);
+         if (!ptw_translate(&pte_trans, pte_addr)) {
+             return false;
+         }
+@@ -335,7 +329,7 @@ static bool mmu_translate(CPUX86State *env, const TranslateParams *in,
+         /*
+          * Page table level 1
+          */
+-        pte_addr = ((pte & ~0xfffu) + ((addr >> 10) & 0xffc)) & a20_mask;
++        pte_addr = (pte & ~0xfffu) + ((addr >> 10) & 0xffc);
+         if (!ptw_translate(&pte_trans, pte_addr)) {
+             return false;
+         }
+@@ -422,10 +416,13 @@ do_check_protect_pse36:
+         }
+     }
+ 
+-    /* align to page_size */
+-    paddr = (pte & a20_mask & PG_ADDRESS_MASK & ~(page_size - 1))
+-          | (addr & (page_size - 1));
++    /* merge offset within page */
++    paddr = (pte & PG_ADDRESS_MASK & ~(page_size - 1)) | (addr & (page_size - 1));
+ 
++    /*
++     * Note that NPT is walked (for both paging structures and final guest
++     * addresses) using the address with the A20 bit set.
++     */
+     if (in->ptw_idx == MMU_NESTED_IDX) {
+         CPUTLBEntryFull *full;
+         int flags, nested_page_size;
+@@ -464,7 +461,7 @@ do_check_protect_pse36:
+         }
+     }
+ 
+-    out->paddr = paddr;
++    out->paddr = paddr & x86_get_a20_mask(env);
+     out->prot = prot;
+     out->page_size = page_size;
+     return true;
+@@ -557,6 +554,10 @@ static bool get_physical_address(CPUX86State *env, vaddr addr,
+         break;
+ 
+     default:
++        if (is_mmu_index_32(mmu_idx)) {
++            addr = (uint32_t)addr;
++        }
++
+         if (likely(env->cr[0] & CR0_PG_MASK)) {
+             in.cr3 = env->cr[3];
+             in.mmu_idx = mmu_idx;
+@@ -580,14 +581,8 @@ static bool get_physical_address(CPUX86State *env, vaddr addr,
+         break;
+     }
+ 
+-    /* Translation disabled. */
++    /* No translation needed. */
+     out->paddr = addr & x86_get_a20_mask(env);
+-#ifdef TARGET_X86_64
+-    if (!(env->hflags & HF_LMA_MASK)) {
+-        /* Without long mode we can only address 32bits in real mode */
+-        out->paddr = (uint32_t)out->paddr;
+-    }
+-#endif
+     out->prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+     out->page_size = TARGET_PAGE_SIZE;
+     return true;
+diff --git a/target/i386/tcg/sysemu/misc_helper.c b/target/i386/tcg/sysemu/misc_helper.c
+index e1528b7..1901712 100644
+--- a/target/i386/tcg/sysemu/misc_helper.c
++++ b/target/i386/tcg/sysemu/misc_helper.c
+@@ -201,6 +201,9 @@ void helper_wrmsr(CPUX86State *env)
+         tlb_flush(cs);
+         break;
+     case MSR_VM_HSAVE_PA:
++        if (val & (0xfff | ((~0ULL) << env_archcpu(env)->phys_bits))) {
++            goto error;
++        }
+         env->vm_hsave = val;
+         break;
+ #ifdef TARGET_X86_64
+diff --git a/target/i386/tcg/sysemu/svm_helper.c b/target/i386/tcg/sysemu/svm_helper.c
+index 32ff0db..5d6de22 100644
+--- a/target/i386/tcg/sysemu/svm_helper.c
++++ b/target/i386/tcg/sysemu/svm_helper.c
+@@ -164,14 +164,19 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
+     uint64_t new_cr3;
+     uint64_t new_cr4;
+ 
+-    cpu_svm_check_intercept_param(env, SVM_EXIT_VMRUN, 0, GETPC());
+-
+     if (aflag == 2) {
+         addr = env->regs[R_EAX];
+     } else {
+         addr = (uint32_t)env->regs[R_EAX];
+     }
+ 
++    /* Exceptions are checked before the intercept.  */
++    if (addr & (0xfff | ((~0ULL) << env_archcpu(env)->phys_bits))) {
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++    }
++
++    cpu_svm_check_intercept_param(env, SVM_EXIT_VMRUN, 0, GETPC());
++
+     qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmrun! " TARGET_FMT_lx "\n", addr);
+ 
+     env->vm_vmcb = addr;
+@@ -463,14 +468,19 @@ void helper_vmload(CPUX86State *env, int aflag)
+     int mmu_idx = MMU_PHYS_IDX;
+     target_ulong addr;
+ 
+-    cpu_svm_check_intercept_param(env, SVM_EXIT_VMLOAD, 0, GETPC());
+-
+     if (aflag == 2) {
+         addr = env->regs[R_EAX];
+     } else {
+         addr = (uint32_t)env->regs[R_EAX];
+     }
+ 
++    /* Exceptions are checked before the intercept.  */
++    if (addr & (0xfff | ((~0ULL) << env_archcpu(env)->phys_bits))) {
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++    }
++
++    cpu_svm_check_intercept_param(env, SVM_EXIT_VMLOAD, 0, GETPC());
++
+     if (virtual_vm_load_save_enabled(env, SVM_EXIT_VMLOAD, GETPC())) {
+         mmu_idx = MMU_NESTED_IDX;
+     }
+@@ -519,14 +529,19 @@ void helper_vmsave(CPUX86State *env, int aflag)
+     int mmu_idx = MMU_PHYS_IDX;
+     target_ulong addr;
+ 
+-    cpu_svm_check_intercept_param(env, SVM_EXIT_VMSAVE, 0, GETPC());
+-
+     if (aflag == 2) {
+         addr = env->regs[R_EAX];
+     } else {
+         addr = (uint32_t)env->regs[R_EAX];
+     }
+ 
++    /* Exceptions are checked before the intercept.  */
++    if (addr & (0xfff | ((~0ULL) << env_archcpu(env)->phys_bits))) {
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++    }
++
++    cpu_svm_check_intercept_param(env, SVM_EXIT_VMSAVE, 0, GETPC());
++
+     if (virtual_vm_load_save_enabled(env, SVM_EXIT_VMSAVE, GETPC())) {
+         mmu_idx = MMU_NESTED_IDX;
+     }
+diff --git a/target/i386/tcg/tcg-cpu.c b/target/i386/tcg/tcg-cpu.c
+index 6e881e9..1d54164 100644
+--- a/target/i386/tcg/tcg-cpu.c
++++ b/target/i386/tcg/tcg-cpu.c
+@@ -68,14 +68,26 @@ static void x86_restore_state_to_opc(CPUState *cs,
+     X86CPU *cpu = X86_CPU(cs);
+     CPUX86State *env = &cpu->env;
+     int cc_op = data[1];
++    uint64_t new_pc;
+ 
+     if (tb_cflags(tb) & CF_PCREL) {
+-        env->eip = (env->eip & TARGET_PAGE_MASK) | data[0];
+-    } else if (tb->flags & HF_CS64_MASK) {
+-        env->eip = data[0];
++        /*
++         * data[0] in PC-relative TBs is also a linear address, i.e. an address with
++         * the CS base added, because it is not guaranteed that EIP bits 12 and higher
++         * stay the same across the translation block.  Add the CS base back before
++         * replacing the low bits, and subtract it below just like for !CF_PCREL.
++         */
++        uint64_t pc = env->eip + tb->cs_base;
++        new_pc = (pc & TARGET_PAGE_MASK) | data[0];
+     } else {
+-        env->eip = (uint32_t)(data[0] - tb->cs_base);
++        new_pc = data[0];
+     }
++    if (tb->flags & HF_CS64_MASK) {
++        env->eip = new_pc;
++    } else {
++        env->eip = (uint32_t)(new_pc - tb->cs_base);
++    }
++
+     if (cc_op != CC_OP_DYNAMIC) {
+         env->cc_op = cc_op;
+     }
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 037bc47..2cc9a0d 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -566,9 +566,9 @@ static void gen_update_eip_next(DisasContext *s)
+     if (tb_cflags(s->base.tb) & CF_PCREL) {
+         tcg_gen_addi_tl(cpu_eip, cpu_eip, s->pc - s->pc_save);
+     } else if (CODE64(s)) {
+-        tcg_gen_movi_tl(cpu_eip, s->base.pc_next);
++        tcg_gen_movi_tl(cpu_eip, s->pc);
+     } else {
+-        tcg_gen_movi_tl(cpu_eip, (uint32_t)(s->base.pc_next - s->cs_base));
++        tcg_gen_movi_tl(cpu_eip, (uint32_t)(s->pc - s->cs_base));
+     }
+     s->pc_save = s->pc;
+ }
+@@ -1326,6 +1326,11 @@ static void gen_repz(DisasContext *s, MemOp ot,
+     TCGLabel *l2;
+     gen_update_cc_op(s);
+     l2 = gen_jz_ecx_string(s);
++    /* Whole pages at once; the loop below still does the last element and any fault. */
++    if ((fn == gen_movs || fn == gen_stos) && CODE64(s) && s->aflag == MO_64
++        && s->override != R_FS && s->override != R_GS) {
++        gen_helper_rep_bulk(tcg_env, tcg_constant_i32(ot), tcg_constant_i32(fn == gen_movs));
++    }
+     fn(s, ot);
+     gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+     /*
+@@ -1480,12 +1485,13 @@ static bool check_iopl(DisasContext *s)
+ /* if d == OR_TMP0, it means memory operand (address in A0) */
+ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+ {
++    /* Invalid lock prefix when destination is not memory or OP_CMPL. */
++    if ((d != OR_TMP0 || op == OP_CMPL) && s1->prefix & PREFIX_LOCK) {
++        gen_illegal_opcode(s1);
++        return;
++    }
++
+     if (d != OR_TMP0) {
+-        if (s1->prefix & PREFIX_LOCK) {
+-            /* Lock prefix when destination is not memory.  */
+-            gen_illegal_opcode(s1);
+-            return;
+-        }
+         gen_op_mov_v_reg(s1, ot, s1->T0, d);
+     } else if (!(s1->prefix & PREFIX_LOCK)) {
+         gen_op_ld_v(s1, ot, s1->T0, s1->A0);
+@@ -2845,10 +2851,6 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
+         }
+     }
+     new_eip &= mask;
+-    new_pc = new_eip + s->cs_base;
+-    if (!CODE64(s)) {
+-        new_pc = (uint32_t)new_pc;
+-    }
+ 
+     gen_update_cc_op(s);
+     set_cc_op(s, CC_OP_DYNAMIC);
+@@ -2864,6 +2866,8 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
+             tcg_gen_andi_tl(cpu_eip, cpu_eip, mask);
+             use_goto_tb = false;
+         }
++    } else if (!CODE64(s)) {
++        new_pc = (uint32_t)(new_eip + s->cs_base);
+     }
+ 
+     if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)) {
+@@ -5523,10 +5527,18 @@ static bool disas_insn(DisasContext *s, CPUState *cpu)
+             goto do_xchg_reg_eax;
+         }
+         if (prefixes & PREFIX_REPZ) {
+-            gen_update_cc_op(s);
+-            gen_update_eip_cur(s);
+-            gen_helper_pause(tcg_env, cur_insn_len_i32(s));
+-            s->base.is_jmp = DISAS_NORETURN;
++            if (tb_cflags(s->base.tb) & CF_PARALLEL) {
++                gen_update_cc_op(s);
++                gen_update_eip_cur(s);
++                gen_helper_pause(tcg_env, cur_insn_len_i32(s));
++                s->base.is_jmp = DISAS_NORETURN;
++            } else {
++                /*
++                 * One vCPU: nobody to yield to. End the TB with an ordinary chained jump;
++                 * helper_pause would longjmp, which is a JS exception here.
++                 */
++                s->base.is_jmp = DISAS_TOO_MANY;
++            }
+         }
+         break;
+     case 0x9b: /* fwait */
+@@ -6974,7 +6986,6 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
+ 
+     dc->prev_insn_end = tcg_last_op();
+     if (tb_cflags(dcbase->tb) & CF_PCREL) {
+-        pc_arg -= dc->cs_base;
+         pc_arg &= ~TARGET_PAGE_MASK;
+     }
+     tcg_gen_insn_start(pc_arg, dc->cc_op);
+diff --git a/tcg/arm/tcg-target.c.inc b/tcg/arm/tcg-target.c.inc
+index fc78566..c9a47b7 100644
+--- a/tcg/arm/tcg-target.c.inc
++++ b/tcg/arm/tcg-target.c.inc
+@@ -1662,6 +1662,9 @@ static void tcg_out_qemu_st_direct(TCGContext *s, MemOp opc, TCGReg datalo,
+             } else {
+                 tcg_out_strd_r(s, h.cond, datalo, h.base, h.index);
+             }
++        } else if (h.index < 0) {
++            tcg_out_st32_12(s, h.cond, datalo, h.base, 0);
++            tcg_out_st32_12(s, h.cond, datahi, h.base, 4);
+         } else if (h.index_scratch) {
+             tcg_out_st32_rwb(s, h.cond, datalo, h.index, h.base);
+             tcg_out_st32_12(s, h.cond, datahi, h.index, 4);
+@@ -1733,9 +1736,9 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
+          * shifted immediate from pc.
+          */
+         int h = -i_disp;
+-        int l = h & 0xfff;
++        int l = -(h & 0xfff);
+ 
+-        h = encode_imm_nofail(h - l);
++        h = encode_imm_nofail(h + l);
+         tcg_out_dat_imm(s, COND_AL, ARITH_SUB, TCG_REG_R0, TCG_REG_PC, h);
+         tcg_out_ld32_12(s, COND_AL, TCG_REG_PC, TCG_REG_R0, l);
+     }
+diff --git a/tcg/loongarch64/tcg-target.c.inc b/tcg/loongarch64/tcg-target.c.inc
+index bab0a17..dcf0205 100644
+--- a/tcg/loongarch64/tcg-target.c.inc
++++ b/tcg/loongarch64/tcg-target.c.inc
+@@ -2327,7 +2327,7 @@ static void tcg_target_init(TCGContext *s)
+     tcg_target_available_regs[TCG_TYPE_I32] = ALL_GENERAL_REGS;
+     tcg_target_available_regs[TCG_TYPE_I64] = ALL_GENERAL_REGS;
+ 
+-    tcg_target_call_clobber_regs = ALL_GENERAL_REGS;
++    tcg_target_call_clobber_regs = ALL_GENERAL_REGS | ALL_VECTOR_REGS;
+     tcg_regset_reset_reg(tcg_target_call_clobber_regs, TCG_REG_S0);
+     tcg_regset_reset_reg(tcg_target_call_clobber_regs, TCG_REG_S1);
+     tcg_regset_reset_reg(tcg_target_call_clobber_regs, TCG_REG_S2);
+diff --git a/tcg/ppc/tcg-target-con-set.h b/tcg/ppc/tcg-target-con-set.h
+index bbd7b21..cb47b29 100644
+--- a/tcg/ppc/tcg-target-con-set.h
++++ b/tcg/ppc/tcg-target-con-set.h
+@@ -35,7 +35,7 @@ C_O1_I3(v, v, v, v)
+ C_O1_I4(r, r, ri, rZ, rZ)
+ C_O1_I4(r, r, r, ri, ri)
+ C_O2_I1(r, r, r)
+-C_O2_I1(o, m, r)
++C_N1O1_I1(o, m, r)
+ C_O2_I2(r, r, r, r)
+ C_O2_I4(r, r, rI, rZM, r, r)
+ C_O2_I4(r, r, r, r, rI, rZM)
+diff --git a/tcg/ppc/tcg-target.c.inc b/tcg/ppc/tcg-target.c.inc
+index 856c3b1..5481696 100644
+--- a/tcg/ppc/tcg-target.c.inc
++++ b/tcg/ppc/tcg-target.c.inc
+@@ -2595,6 +2595,7 @@ static void tcg_out_qemu_ldst_i128(TCGContext *s, TCGReg datalo, TCGReg datahi,
+         tcg_debug_assert(!need_bswap);
+         tcg_debug_assert(datalo & 1);
+         tcg_debug_assert(datahi == datalo - 1);
++        tcg_debug_assert(!is_ld || datahi != index);
+         insn = is_ld ? LQ : STQ;
+         tcg_out32(s, insn | TAI(datahi, index, 0));
+     } else {
+@@ -4071,7 +4072,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode op)
+ 
+     case INDEX_op_qemu_ld_a32_i128:
+     case INDEX_op_qemu_ld_a64_i128:
+-        return C_O2_I1(o, m, r);
++        return C_N1O1_I1(o, m, r);
+     case INDEX_op_qemu_st_a32_i128:
+     case INDEX_op_qemu_st_a64_i128:
+         return C_O0_I3(o, m, r);
+diff --git a/tcg/s390x/tcg-target.c.inc b/tcg/s390x/tcg-target.c.inc
+index fbee43d..7f6b84a 100644
+--- a/tcg/s390x/tcg-target.c.inc
++++ b/tcg/s390x/tcg-target.c.inc
+@@ -683,7 +683,7 @@ static void tcg_out_insn_VRIc(TCGContext *s, S390Opcode op,
+     tcg_debug_assert(is_vector_reg(v3));
+     tcg_out16(s, (op & 0xff00) | ((v1 & 0xf) << 4) | (v3 & 0xf));
+     tcg_out16(s, i2);
+-    tcg_out16(s, (op & 0x00ff) | RXB(v1, 0, v3, 0) | (m4 << 12));
++    tcg_out16(s, (op & 0x00ff) | RXB(v1, v3, 0, 0) | (m4 << 12));
+ }
+ 
+ static void tcg_out_insn_VRRa(TCGContext *s, S390Opcode op,
+@@ -738,7 +738,7 @@ static void tcg_out_insn_VRSa(TCGContext *s, S390Opcode op, TCGReg v1,
+     tcg_debug_assert(is_vector_reg(v3));
+     tcg_out16(s, (op & 0xff00) | ((v1 & 0xf) << 4) | (v3 & 0xf));
+     tcg_out16(s, b2 << 12 | d2);
+-    tcg_out16(s, (op & 0x00ff) | RXB(v1, 0, v3, 0) | (m4 << 12));
++    tcg_out16(s, (op & 0x00ff) | RXB(v1, v3, 0, 0) | (m4 << 12));
+ }
+ 
+ static void tcg_out_insn_VRSb(TCGContext *s, S390Opcode op, TCGReg v1,
+@@ -762,7 +762,7 @@ static void tcg_out_insn_VRSc(TCGContext *s, S390Opcode op, TCGReg r1,
+     tcg_debug_assert(is_vector_reg(v3));
+     tcg_out16(s, (op & 0xff00) | (r1 << 4) | (v3 & 0xf));
+     tcg_out16(s, b2 << 12 | d2);
+-    tcg_out16(s, (op & 0x00ff) | RXB(0, 0, v3, 0) | (m4 << 12));
++    tcg_out16(s, (op & 0x00ff) | RXB(0, v3, 0, 0) | (m4 << 12));
+ }
+ 
+ static void tcg_out_insn_VRX(TCGContext *s, S390Opcode op, TCGReg v1,
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 7a24a24..b1bb9d6 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -457,7 +457,7 @@ static inline int cur_sub_buf_off_rel()
+     return (int)sub_buf_ptr - (int)sub_buf;
+ }
+ 
+-#define LABEL_MAX 200
++#define LABEL_MAX 2000
+ 
+ struct label_placeholder {
+     int label;
+@@ -468,8 +468,8 @@ struct label_context {
+     int block_idx;
+ };
+ 
+-#define WASM_NUM_HELPER_FUNCS_MAX 200
+-#define WASM_HELPER_ADDED_TYPES_SECTION_MAX 200
++#define WASM_NUM_HELPER_FUNCS_MAX 1000
++#define WASM_HELPER_ADDED_TYPES_SECTION_MAX 8192
+ __thread uint32_t num_helper_funcs;
+ __thread uint32_t target_helper_funcs[WASM_NUM_HELPER_FUNCS_MAX];
+ __thread uint8_t target_helper_types[WASM_HELPER_ADDED_TYPES_SECTION_MAX];
+@@ -478,6 +478,9 @@ __thread int wasm_block_idx;
+ __thread struct label_placeholder block_ptr_placeholder[LABEL_MAX];
+ __thread int block_ptr_placeholder_idx_pos;
+ __thread int label_to_block[LABEL_MAX];
++#define WASM_RELOC_MAX 4000
++__thread uint32_t wasm_relocs[WASM_RELOC_MAX];
++__thread int wasm_reloc_pos;
+ 
+ static int wasm_block_current_idx(TCGContext *s)
+ {
+@@ -527,7 +530,9 @@ static void wasm_add_helper_types_pos(TCGContext *s, int i)
+ 
+ static int wasm_register_helper_alloc_num(TCGContext *s)
+ {
+-    tcg_debug_assert(num_helper_funcs <= WASM_NUM_HELPER_FUNCS_MAX);
++    if (num_helper_funcs >= 120) {
++        siglongjmp(s->jmp_trans, -2); /* type indexes are one byte: retry with a shorter TB */
++    }
+     return num_helper_funcs++;
+ }
+ 
+@@ -556,7 +561,9 @@ static void wasm_add_label_context(TCGContext *s, int label, int block)
+ static void wasm_add_label_block_ptr_placeholder(int label, uintptr_t code_ptr)
+ {
+     int i = block_ptr_placeholder_idx_pos++;
+-    tcg_debug_assert(i <= LABEL_MAX);
++    if (i >= LABEL_MAX || label >= LABEL_MAX) {
++        abort();
++    }
+     block_ptr_placeholder[i].label = label;
+     block_ptr_placeholder[i].ptr = code_ptr;
+ }
+@@ -797,6 +804,7 @@ static void tcg_out_movext3(TCGContext *s, const TCGMovExtend *i1,
+ #define C_O1_I4(O1, I1, I2, I3, I4)     C_PFX5(c_o1_i4_, O1, I1, I2, I3, I4),
+ 
+ #define C_N1_I2(O1, I1, I2)             C_PFX3(c_n1_i2_, O1, I1, I2),
++#define C_N1O1_I1(O1, O2, I1)           C_PFX3(c_n1o1_i1_, O1, O2, I1),
+ #define C_N2_I1(O1, O2, I1)             C_PFX3(c_n2_i1_, O1, O2, I1),
+ 
+ #define C_O2_I1(O1, O2, I1)             C_PFX3(c_o2_i1_, O1, O2, I1),
+@@ -820,6 +828,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode);
+ #undef C_O1_I3
+ #undef C_O1_I4
+ #undef C_N1_I2
++#undef C_N1O1_I1
+ #undef C_N2_I1
+ #undef C_O2_I1
+ #undef C_O2_I2
+@@ -840,6 +849,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode);
+ #define C_O1_I4(O1, I1, I2, I3, I4)     { .args_ct_str = { #O1, #I1, #I2, #I3, #I4 } },
+ 
+ #define C_N1_I2(O1, I1, I2)             { .args_ct_str = { "&" #O1, #I1, #I2 } },
++#define C_N1O1_I1(O1, O2, I1)           { .args_ct_str = { "&" #O1, #O2, #I1 } },
+ #define C_N2_I1(O1, O2, I1)             { .args_ct_str = { "&" #O1, "&" #O2, #I1 } },
+ 
+ #define C_O2_I1(O1, O2, I1)             { .args_ct_str = { #O1, #O2, #I1 } },
+@@ -862,6 +872,7 @@ static const TCGTargetOpDef constraint_sets[] = {
+ #undef C_O1_I3
+ #undef C_O1_I4
+ #undef C_N1_I2
++#undef C_N1O1_I1
+ #undef C_N2_I1
+ #undef C_O2_I1
+ #undef C_O2_I2
+@@ -882,6 +893,7 @@ static const TCGTargetOpDef constraint_sets[] = {
+ #define C_O1_I4(O1, I1, I2, I3, I4)     C_PFX5(c_o1_i4_, O1, I1, I2, I3, I4)
+ 
+ #define C_N1_I2(O1, I1, I2)             C_PFX3(c_n1_i2_, O1, I1, I2)
++#define C_N1O1_I1(O1, O2, I1)           C_PFX3(c_n1o1_i1_, O1, O2, I1)
+ #define C_N2_I1(O1, O2, I1)             C_PFX3(c_n2_i1_, O1, O2, I1)
+ 
+ #define C_O2_I1(O1, O2, I1)             C_PFX3(c_o2_i1_, O1, O2, I1)
+@@ -3131,6 +3143,7 @@ static void process_op_defs(TCGContext *s)
+                     .pair = 2,
+                     .pair_index = o,
+                     .regs = def->args_ct[o].regs << 1,
++                    .newreg = def->args_ct[o].newreg,
+                 };
+                 def->args_ct[o].pair = 1;
+                 def->args_ct[o].pair_index = i;
+@@ -3147,6 +3160,7 @@ static void process_op_defs(TCGContext *s)
+                     .pair = 1,
+                     .pair_index = o,
+                     .regs = def->args_ct[o].regs >> 1,
++                    .newreg = def->args_ct[o].newreg,
+                 };
+                 def->args_ct[o].pair = 2;
+                 def->args_ct[o].pair_index = i;
+@@ -5179,17 +5193,21 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                 break;
+ 
+             case 1: /* first of pair */
+-                tcg_debug_assert(!arg_ct->newreg);
+                 if (arg_ct->oalias) {
+                     reg = new_args[arg_ct->alias_index];
+-                    break;
++                } else if (arg_ct->newreg) {
++                    reg = tcg_reg_alloc_pair(s, arg_ct->regs,
++                                             i_allocated_regs | o_allocated_regs,
++                                             output_pref(op, k),
++                                             ts->indirect_base);
++                } else {
++                    reg = tcg_reg_alloc_pair(s, arg_ct->regs, o_allocated_regs,
++                                             output_pref(op, k),
++                                             ts->indirect_base);
+                 }
+-                reg = tcg_reg_alloc_pair(s, arg_ct->regs, o_allocated_regs,
+-                                         output_pref(op, k), ts->indirect_base);
+                 break;
+ 
+             case 2: /* second of pair */
+-                tcg_debug_assert(!arg_ct->newreg);
+                 if (arg_ct->oalias) {
+                     reg = new_args[arg_ct->alias_index];
+                 } else {
+@@ -5972,147 +5990,32 @@ static void tcg_out_ld_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
+ 
+ #if defined(EMSCRIPTEN) && !defined(CONFIG_TCG_INTERPRETER)
+ 
+-static const uint8_t mod_header_a[] = {
+-    0x0, 0x61, 0x73, 0x6d,               // magic
+-    0x01, 0x0, 0x0, 0x0,                 // version
+-    // type section
+-    0x01, 0x80, 0x80, 0x80, 0x80, 0x00,
+-    0x80, 0x80, 0x80, 0x80, 0x00,
+-    0x60,
+-    0x01, 0x7f,
+-    0x01, 0x7f,
+-    
+-};
+-static const uint8_t mod_header_b[] = {
+-    // import section
+-    0x02, 0x80, 0x80, 0x80, 0x80, 0x00,
+-    0x80, 0x80, 0x80, 0x80, 0x00,
+-    0x03, 0x65, 0x6e, 0x76,
+-    0x06, 0x62, 0x75, 0x66, 0x66, 0x65, 0x72,
+-    0x02, 0x03, 0x00, 0x80, 0x80, 0x80, 0x80, 0x00,
+-};
+-
+-static const uint8_t mod_header_c[] = {
+-    // function section
+-    0x03, 2, 1, 0x00,
+-    // global section
+-    0x06, 0x7e,
+-    25,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    0x7e, 0x01, 0x42, 0x00, 0x0b,
+-    // export section
+-    0x07, 13,
+-    1,
+-    0x05, 0x73, 0x74, 0x61, 0x72, 0x74,
+-    0x00, 0x80, 0x80, 0x80, 0x80, 0x00,
+-};
+-
+-static const uint8_t mod_header_d[] = {
+-    0x0a, 0x80, 0x80, 0x80, 0x80, 0x00,
+-    0x80, 0x80, 0x80, 0x80, 0x00,
+-    0x80, 0x80, 0x80, 0x80, 0x00,
++/* Start of every TB function: locals and prologue. Modules are put together in wasm32.c. */
++static const uint8_t wasm_prologue[] = {
++    0x2, 0x2, 0x7f, 22, 0x7e,   // 5 temporaries, R0..R15, block_ptr
+ 
+-    0x2, 0x2, 0x7f, 0x5, 0x7e,
+-    
+-    // initialize the instance
+     0x20, 0x0,               // local.get $ctx
+-    0x28, 0, DO_INIT_OFF,    // i32.load do_init_ptr
+-    0x41, 0,                 // i32.const 0
+-    0x47,                    // i32.ne
++    0x28, 0, DO_INIT_OFF,    // i32.load do_init
+     0x04, 0x40,              // if
+-
+-    0x23, 14,                // global.get $env
+-    0x50,                    // i64.eqz
+-    0x04, 0x40,              // if
+-    // fundamental variables
+-    0x20, 0x0,               // local.get $ctx
+-    0x28, 0, ENV_OFF,        // i32.load env
+-    0xad,                    // extend
+-    0x24, 14,                // global.set $14
+-    0x20, 0x0,               // local.get $ctx
+-    0x28, 0, STACK_OFF,      // i32.load stack
+-    0xad,                    // extend
+-    0x24, 15,                // global.set $15
+-    0x0b,                    // end
+-
+-    0x20, 0x0,               // local.get $ctx
+-    0x41, 0x00,              // i32.const 0
+-    0x36, 0x00, DO_INIT_OFF, // i32.store do_init
+-    0x42, 0x00,              // i64.const 0
+-    0x24, 16,                // global.set $block_ptr
++    0x20, 0x0, 0x28, 0, ENV_OFF, 0xad, 0x21, 8 + 14,    // $r14 = ctx->env
++    0x20, 0x0, 0x28, 0, STACK_OFF, 0xad, 0x21, 8 + 15,  // $r15 = ctx->stack
++    0x20, 0x0, 0x41, 0x00, 0x36, 0x00, DO_INIT_OFF,     // ctx->do_init = 0
++    0x05,                    // else: Asyncify is rewinding, restore what UNWIND_SPILL saved
++    0x23, 0, 0x21, 8 + 0, 0x23, 1, 0x21, 8 + 1, 0x23, 2, 0x21, 8 + 2,
++    0x23, 3, 0x21, 8 + 3, 0x23, 4, 0x21, 8 + 4, 0x23, 5, 0x21, 8 + 5,
++    0x23, 6, 0x21, 8 + 6, 0x23, 7, 0x21, 8 + 7, 0x23, 8, 0x21, 8 + 8,
++    0x23, 9, 0x21, 8 + 9, 0x23, 10, 0x21, 8 + 10, 0x23, 11, 0x21, 8 + 11,
++    0x23, 12, 0x21, 8 + 12, 0x23, 13, 0x21, 8 + 13, 0x23, 14, 0x21, 8 + 14,
++    0x23, 15, 0x21, 8 + 15, 0x23, 16, 0x21, 8 + 16,
+     0x0b,                    // end
+ 
++    0x02, 0x40,              // block: UNWIND_SPILL label
+     0x03, 0x40,              // loop
+-    0x23, 16,                // global.get $block_ptr
++    0x20, 8 + 16,            // $block_ptr
+     0x50,                    // i64.eqz
+     0x04, 0x40,              // if
+ };
+ 
+-static void write_wasm_type_section_size(TCGContext *s, void *header_a_ptr, uint32_t added) {
+-    uint32_t type_section_size = added + 10;
+-    fill_uint32_leb128((uintptr_t)header_a_ptr + 9, type_section_size);
+-    fill_uint32_leb128((uintptr_t)header_a_ptr + 14, num_helper_funcs + 1);
+-}
+-static void write_wasm_memory_size(TCGContext *s, void *header_b_ptr) {
+-    fill_uint32_leb128((uintptr_t)header_b_ptr + 25, (uint32_t)(~0) / 65536);
+-}
+-static void write_wasm_import_section_size(TCGContext *s, void *header_b_ptr, uint32_t added, uint32_t num_imported_funcs) {
+-    uint32_t import_section_size = 35 + added - 11;
+-    fill_uint32_leb128((uintptr_t)header_b_ptr + 1, import_section_size);
+-    fill_uint32_leb128((uintptr_t)header_b_ptr + 6, num_imported_funcs + 1/*buffer+helpers...*/);
+-}
+-static void write_wasm_export_section_size(TCGContext *s, void *header_c_ptr, uint32_t startidx) {
+-    fill_uint32_leb128((uintptr_t)header_c_ptr + 142, startidx);
+-}
+-static void write_wasm_code_size(TCGContext *s, void *header_d_ptr, int code_size, int code_nums) {
+-    code_size = code_size + 66;
+-    fill_uint32_leb128((uintptr_t)header_d_ptr + 1, code_size);
+-    fill_uint32_leb128((uintptr_t)header_d_ptr + 6, code_nums);
+-    fill_uint32_leb128((uintptr_t)header_d_ptr + 11, code_size - 10);
+-}
+-
+-uint8_t *tcg_out_import_entry(TCGContext *s, uint8_t* wasm_blob_ptr, int i, int typeidx)
+-{
+-    *wasm_blob_ptr++ = 6; // helper
+-    *wasm_blob_ptr++ = 0x68;
+-    *wasm_blob_ptr++ = 0x65;
+-    *wasm_blob_ptr++ = 0x6c;
+-    *wasm_blob_ptr++ = 0x70;
+-    *wasm_blob_ptr++ = 0x65;
+-    *wasm_blob_ptr++ = 0x72;
+-    char buf[100];
+-    int n = snprintf(buf, sizeof(buf), "%d", i);
+-    wasm_blob_ptr += write_uint32_leb128((uintptr_t)wasm_blob_ptr, n);
+-    memcpy(wasm_blob_ptr, buf, n);
+-    wasm_blob_ptr += n;
+-    *wasm_blob_ptr++ = 0x00;    //type(0)
+-    *wasm_blob_ptr++ = typeidx; //typeidx
+-    return wasm_blob_ptr;
+-}
+-
+ #endif
+ 
+ static void tcg_out_ld_helper_ret(TCGContext *s, const TCGLabelQemuLdst *ldst,
+@@ -6396,6 +6299,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     sub_buf_ptr = sub_buf;
+     tcg_out_init();
+     num_helper_funcs = 0;
++    wasm_reloc_pos = 0;
+     wasm_block_idx = 0;
+     block_ptr_placeholder_idx_pos = 0;
+     target_helper_types_pos = 0;
+@@ -6536,6 +6440,15 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     tcg_sub_out8(s, 0x0b); //end if
+     tcg_sub_out8(s, 0x0b); //end loop
+     tcg_sub_out8(s, 0x0); // unreachable
++    tcg_sub_out8(s, 0x0b); //end block (UNWIND_SPILL lands here)
++    for (int i = 0; i < 17; i++) {
++        tcg_sub_out8(s, 0x20); // local.get
++        tcg_sub_out8(s, 8 + i);
++        tcg_sub_out8(s, 0x24); // global.set
++        tcg_sub_out8(s, i);
++    }
++    tcg_sub_out8(s, 0x41); // i32.const 0
++    tcg_sub_out8(s, 0x00);
+     tcg_sub_out8(s, 0x0b); //end func
+ 
+     // fill blocks
+@@ -6551,78 +6464,39 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     int code_size = (uint32_t)((uintptr_t)s->code_ptr - (uintptr_t)code_begin - 4);
+     *(uint32_t *)code_begin = code_size;
+ 
++    /*
++     * What wasm32.c needs to place this TB in a module, each preceded by its size:
++     * helper function types, function body, helper table indexes, call relocations.
++     */
+     int sub_buf_len = sub_buf_ptr - sub_buf;
+-    int wasm_body_size = sub_buf_len;
+-
+-    // write header
+-    uint8_t *wasm_blob_ptr = s->code_ptr;
+-    uint8_t *wasm_blob_ptr_base = s->code_ptr;
+-    wasm_blob_ptr += 4; // placeholder for size
+-
+-    if (unlikely(((void *)wasm_blob_ptr + sizeof(mod_header_a) + target_helper_types_pos) > s->code_gen_highwater)) {
+-        return -1;
+-    }
+-    uint8_t *header_a_base = wasm_blob_ptr;
+-    memcpy(wasm_blob_ptr, mod_header_a, sizeof(mod_header_a));
+-    wasm_blob_ptr += sizeof(mod_header_a);
+-    memcpy(wasm_blob_ptr, target_helper_types, target_helper_types_pos);
+-    wasm_blob_ptr += target_helper_types_pos;
+-    write_wasm_type_section_size(s, header_a_base, target_helper_types_pos);
+-    
+-    if (unlikely(((void *)wasm_blob_ptr + sizeof(mod_header_b)) > s->code_gen_highwater)) {
+-        return -1;
+-    }
+-    uint8_t *header_b_base = wasm_blob_ptr;
+-    memcpy(wasm_blob_ptr, mod_header_b, sizeof(mod_header_b));
+-    wasm_blob_ptr += sizeof(mod_header_b);
+-    uint8_t *header_b_adding_base = wasm_blob_ptr;
+-    for (int i = 0; i < num_helper_funcs; i++) {
+-        wasm_blob_ptr = tcg_out_import_entry(s, wasm_blob_ptr, i, i+1/*type0=start,1=helpers...*/);
+-    }
+-    write_wasm_import_section_size(s, header_b_base, (uint32_t)wasm_blob_ptr - (uint32_t)header_b_adding_base, num_helper_funcs);
+-    write_wasm_memory_size(s, header_b_base);
+-
+-    if (unlikely(((void *)wasm_blob_ptr + sizeof(mod_header_c)) > s->code_gen_highwater)) {
+-        return -1;
+-    }
+-    uint8_t *header_c_base = wasm_blob_ptr;
+-    memcpy(wasm_blob_ptr, mod_header_c, sizeof(mod_header_c));
+-    wasm_blob_ptr += sizeof(mod_header_c);
+-    write_wasm_export_section_size(s, header_c_base, num_helper_funcs);
+-
+-    if (unlikely(((void *)wasm_blob_ptr + sizeof(mod_header_d)) > s->code_gen_highwater)) {
++    if (unlikely((void *)s->code_ptr + 16 + target_helper_types_pos + sizeof(wasm_prologue) +
++                 sub_buf_len + num_helper_funcs * 4 + wasm_reloc_pos * 4 > s->code_gen_highwater)) {
+         return -1;
+     }
+-    uint8_t *header_d_ptr = wasm_blob_ptr;
+-    memcpy(wasm_blob_ptr, mod_header_d, sizeof(mod_header_d));
+-    wasm_blob_ptr += sizeof(mod_header_d);
+-    write_wasm_code_size(s, header_d_ptr, wasm_body_size, 1);
+-    s->code_ptr = wasm_blob_ptr;
++    *(uint32_t *)s->code_ptr = target_helper_types_pos;
++    s->code_ptr += 4;
++    memcpy(s->code_ptr, target_helper_types, target_helper_types_pos);
++    s->code_ptr += target_helper_types_pos;
+ 
+-    // write body
+-    if (unlikely(((void *)s->code_ptr + sub_buf_len) > s->code_gen_highwater)) {
+-        return -1;
+-    }
++    *(uint32_t *)s->code_ptr = sizeof(wasm_prologue) + sub_buf_len;
++    s->code_ptr += 4;
++    memcpy(s->code_ptr, wasm_prologue, sizeof(wasm_prologue));
++    s->code_ptr += sizeof(wasm_prologue);
+     memcpy(s->code_ptr, sub_buf, sub_buf_len);
+     s->code_ptr += sub_buf_len;
+ 
+-    // write blob size
+-    if (sub_buf_len > SUB_BUF_MAX) {
+-        printf("sub too large sub_buf_len: %d\n", sub_buf_len); fflush(stdout);
+-        exit(1);
+-    }
+-    *(uint32_t *)wasm_blob_ptr_base = s->code_ptr - wasm_blob_ptr_base - 4;
+-
+-    // record importing helper functions
+-    if (unlikely(((void *)s->code_ptr + 4 + num_helper_funcs * 4) > s->code_gen_highwater)) {
+-        return -1;
+-    }
+-    size_base = (uint32_t*)s->code_ptr;
++    *(uint32_t *)s->code_ptr = num_helper_funcs * 4;
+     s->code_ptr += 4;
+     memcpy(s->code_ptr, target_helper_funcs, num_helper_funcs * 4);
+     s->code_ptr += num_helper_funcs * 4;
+-    *size_base = num_helper_funcs * 4;
+-    
++
++    *(uint32_t *)s->code_ptr = wasm_reloc_pos * 4;
++    s->code_ptr += 4;
++    for (int i = 0; i < wasm_reloc_pos; i++) {
++        *(uint32_t *)s->code_ptr = wasm_relocs[i] + sizeof(wasm_prologue);
++        s->code_ptr += 4;
++    }
++
+     if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
+         return -1;
+     }
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index d60ce4b..988d45c 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -28,8 +28,11 @@
+ #include <string.h>
+ #include <emscripten.h>
+ #include <emscripten/threading.h>
++#include "../accel/tcg/tb-context.h"
++#include "qemu/qht.h"
+ #include "wasm32.h"
+ 
++int wasm_hot = 200;
+ __thread uintptr_t tci_tb_ptr;
+ 
+ /* Disassemble TCI bytecode. */
+@@ -38,44 +41,84 @@ int print_insn_tci(bfd_vma addr, disassemble_info *info)
+     return 0; //nop
+ }
+ 
+-EM_JS(int, instantiate_wasm, (), {
+-        const memory_v = new DataView(HEAP8.buffer);
+-
+-        const tb_ptr = memory_v.getInt32(Module.__wasm32_tb.tb_ptr_ptr, true);
+-        const export_vec_size = memory_v.getInt32(tb_ptr + 4, true);
+-        const export_vec_begin = tb_ptr + 4 + 4;
+-
+-        const counter_vec_size = memory_v.getInt32(export_vec_begin + export_vec_size, true);
+-        const counter_vec_begin = export_vec_begin + export_vec_size + 4;
+-        
+-        const tmp_body_size = memory_v.getInt32(counter_vec_begin + counter_vec_size, true);
+-        const tmp_body_begin = counter_vec_begin + counter_vec_size + 4;
+-        const wasm_size = memory_v.getInt32(tmp_body_begin + tmp_body_size, true);
+-        const wasm_begin = tmp_body_begin + tmp_body_size + 4;
+-        const import_vec_size = memory_v.getInt32(wasm_begin + wasm_size, true);
+-        const import_vec_begin = wasm_begin + wasm_size + 4;
+-
+-        // Create a full copy of the bytes instead of a subarray view to fix Firefox compatibility
+-        // See: https://bugzilla.mozilla.org/show_bug.cgi?id=1965217
+-        const wasmBytes = new Uint8Array(HEAP8.slice(wasm_begin, wasm_begin + wasm_size));
+-        
+-        var helper = {};
+-        for (var i = 0; i < import_vec_size / 4; i++) {
+-            helper[i] = wasmTable.get(memory_v.getInt32(import_vec_begin + i * 4, true));
++/*
++ * Compile a batch of TBs into one module. A module and an instance per TB cost tens of
++ * kilobytes each in the browser; sharing them makes it cheap to compile many more TBs.
++ * tbs: array of n TB code pointers, out: receives n function table indexes.
++ */
++EM_JS(void, instantiate_wasm, (uint32_t *tbs, int n, int *out), {
++    const u8 = HEAPU8, u32 = (p) => HEAPU32[p >>> 2], T = Module.__wasm32_tb;
++    const types = new Map(), funcs = new Map(), typeList = [], funcList = [], bodies = [];
++    const typeOf = (from, to) => {
++        const key = String.fromCharCode.apply(null, u8.subarray(from, to));
++        let t = types.get(key);
++        if (t === undefined) { t = typeList.length + 1; types.set(key, t); typeList.push([from, to]); }
++        return t;
++    };
++    /* sizes are not aligned after the byte arrays, so read them bytewise */
++    const r32 = (p) => (u8[p] | u8[p + 1] << 8 | u8[p + 2] << 16 | u8[p + 3] << 24) >>> 0;
++    let total = 0;
++    for (let k = 0; k < n; k++) {
++        let p = r32((tbs >>> 0) + k * 4) + 4;
++        p += r32(p) + 4;                       /* instance slots */
++        p += r32(p) + 4;                       /* counters */
++        p += r32(p) + 4;                       /* TCI code */
++        let t = p + 4;
++        p += r32(p) + 4;
++        const body = p + 4, len = r32(p);
++        p += len + 4;
++        const helpers = p + 4, nh = r32(p) >>> 2;
++        p += nh * 4 + 4;
++        const map = [];
++        for (let i = 0; i < nh; i++) {
++            const from = t;                    /* 0x60, n, args, m, results */
++            t += 2 + u8[t + 1];
++            t += 1 + u8[t];
++            const h = r32(helpers + i * 4);
++            let f = funcs.get(h);
++            if (f === undefined) { f = funcList.length; funcs.set(h, f); funcList.push([h, typeOf(from, t)]); }
++            map.push(f);
+         }
+-        const mod = new WebAssembly.Module(wasmBytes);
+-        const inst = new WebAssembly.Instance(mod, {
+-                "env": {
+-                    "buffer": wasmMemory,
+-                        },
+-                    "helper": helper,
+-                        });
+-
+-        Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
+-
+-        const fidx = addFunction(inst.exports.start, 'ii');
+-
+-        return fidx;
++        bodies.push([body, len, map, p + 4, r32(p) >>> 2]);
++        total += len + 32;
++    }
++    let sz = total + 1024 + n * 16 + funcList.length * 24;
++    for (const [a, b] of typeList) sz += b - a;
++    const m = new Uint8Array(sz);
++    let o = 0;
++    const leb = (v) => { do { const b = v & 127; v >>>= 7; m[o++] = v ? b | 128 : b; } while (v); };
++    const leb5 = (at, v) => { for (let i = 0; i < 4; i++) { m[at + i] = v & 127 | 128; v >>>= 7; } m[at + 4] = v; };
++    const section = (id, fill) => { m[o++] = id; const at = o; o += 5; fill(); leb5(at, o - at - 5); };
++    const name = (s) => { leb(s.length); for (let i = 0; i < s.length; i++) m[o++] = s.charCodeAt(i); };
++    m.set([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]); o = 8;
++    section(1, () => {
++        leb(typeList.length + 1);
++        m.set([0x60, 1, 0x7f, 1, 0x7f], o); o += 5;
++        for (const [a, b] of typeList) { m.set(u8.subarray(a, b), o); o += b - a; }
++    });
++    section(2, () => {
++        leb(funcList.length + 1);
++        name("e"); name("m"); m[o++] = 2; m[o++] = 3; leb(0); leb(65535);
++        funcList.forEach(([h, t], i) => { name("h"); name("" + i); m[o++] = 0; leb(t); });
++    });
++    section(3, () => { leb(n); for (let k = 0; k < n; k++) m[o++] = 0; });
++    /* only hold guest registers while Asyncify unwinds, so one set does for the batch */
++    section(6, () => { leb(17); for (let i = 0; i < 17; i++) { m.set([0x7e, 1, 0x42, 0, 0x0b], o); o += 5; } });
++    section(7, () => { leb(n); for (let k = 0; k < n; k++) { name("" + k); m[o++] = 0; leb(funcList.length + k); } });
++    section(10, () => {
++        leb(n);
++        for (const [body, len, map, rel, nr] of bodies) {
++            leb(len);
++            m.set(u8.subarray(body, body + len), o);
++            for (let i = 0; i < nr; i++) { const at = o + r32(rel + i * 4); leb5(at, map[m[at] & 127]); }
++            o += len;
++        }
++    });
++    const h = {};
++    funcList.forEach(([f], i) => { h[i] = wasmTable.get(f); });
++    const inst = new WebAssembly.Instance(new WebAssembly.Module(m.subarray(0, o)), { "e": { "m": wasmMemory }, "h": h });
++    T.inst_gc_registry.register(inst, n);
++    for (let k = 0; k < n; k++) HEAP32[(out >>> 2) + k] = addFunction(inst.exports[k], 'ii');
+ });
+ 
+ __thread bool initdone = false;
+@@ -94,8 +137,6 @@ EM_JS(void, remove_module_js, (), {
+         memory_v.setInt32(Module.__wasm32_tb.to_remove_instance_idx_ptr, 0, true);
+     });
+ 
+-int instance_alive_global = 0;
+-__thread int instance_alive_local = 0;
+ __thread int instance_running_local = 0;
+ __thread uint32_t instance_garbage_collected_local = 0;
+ 
+@@ -104,61 +145,39 @@ struct instance_info {
+     int fidx;
+ };
+ 
+-#define MAX_INSTANCE_ALIVE 15000
+-#define INSTANCE_RUNNING_LEN MAX_INSTANCE_ALIVE
++/* Compiled TBs kept at once (see BATCH); the oldest quarter goes when the limit is reached. */
++#define INSTANCE_RUNNING_LEN 65536
++int wasm_max = 24000;
+ __thread struct instance_info instance_running[INSTANCE_RUNNING_LEN];
+ __thread int instance_running_begin = 0;
+ __thread int instance_running_end = 0;
+ 
+-#define TO_REMOVE_INSTANCE_SIZE 50000
+-__thread static int to_remove_instance[TO_REMOVE_INSTANCE_SIZE];
++__thread static int to_remove_instance[INSTANCE_RUNNING_LEN];
+ __thread static int to_remove_instance_idx = 0;
++static __thread bool evicted;
+ 
+-static bool can_add_instance()
+-{
+-    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE;
+-}
+-
+-static void inc_instance_local()
++static bool can_add_instance(void)
+ {
+-    instance_running_local++;
+-    instance_alive_local++;
++    return instance_running_local < wasm_max;
+ }
+ 
+-static int instance_pending_gc_local()
+-{
+-    return (instance_alive_local - instance_running_local);
+-}
+-
+-static void check_instance_garbage_collected()
+-{
+-    if (instance_garbage_collected_local > 0) {
+-        if (instance_garbage_collected_local > instance_pending_gc_local()) {
+-            printf("unexpected number of removed instances %d > %d",
+-                   instance_garbage_collected_local, instance_pending_gc_local()); fflush(stdout);
+-            exit(1);
+-        }
+-        qatomic_sub(&instance_alive_global, instance_garbage_collected_local);
+-        instance_alive_local -= instance_garbage_collected_local;
+-        instance_garbage_collected_local = 0;
+-    }
+-}
+-
+-static void remove_instance_running_local()
++/*
++ * Never wait for the browser to collect what was dropped: that can take minutes, all of
++ * them spent in the interpreter.
++ */
++static void remove_instance_running_local(void)
+ {
+-    if (instance_pending_gc_local() > 0) {
+-        return;
+-    }
+-    int to_remove = instance_running_local / 2;
++    int to_remove = instance_running_local / 4;
+     for (int i = 0; i < to_remove; i++) {
+         instance_running[instance_running_begin].tb = NULL;
+         to_remove_instance[to_remove_instance_idx++] = instance_running[instance_running_begin].fidx;
+         instance_running_local--;
+-        instance_running_begin = (instance_running_begin + 1)%INSTANCE_RUNNING_LEN;
++        instance_running_begin = (instance_running_begin + 1) % INSTANCE_RUNNING_LEN;
+     }
+     if (to_remove_instance_idx > 0) {
+         remove_module_js();
+     }
++    evicted = true;
+ }
+ 
+ static void add_instance_running_local(int fidx, void *tb_ptr)
+@@ -170,8 +189,7 @@ static void add_instance_running_local(int fidx, void *tb_ptr)
+     *(uint32_t*)tb_export_ptr = (uint32_t)(&(instance_running[instance_running_end]));
+ 
+     instance_running_end  = (instance_running_end+1)%INSTANCE_RUNNING_LEN;
+-    inc_instance_local();
+-    qatomic_inc(&instance_alive_global);
++    instance_running_local++;
+ 
+ }
+ 
+@@ -196,11 +214,11 @@ __thread int exec_cnt = MAX_EXEC_NUM;
+ static inline void trysleep()
+ {
+     if (--exec_cnt == 0) {
+-        if (!can_add_instance()) {
+-            emscripten_sleep(0); // return to the browser main loop
+-            check_instance_garbage_collected();
+-        }
+         exec_cnt = MAX_EXEC_NUM;
++        if (evicted) {
++            evicted = false;
++            emscripten_sleep(0); /* one turn of the event loop lets the engine free modules */
++        }
+     }
+ }
+ 
+@@ -238,11 +256,7 @@ EM_JS(void, init_wasm32_js, (int tb_ptr_ptr, int cur_core_num, int to_remove_ins
+             to_remove_instance_idx_ptr: to_remove_instance_idx_ptr,
+             instance_garbage_collected_ptr: instance_garbage_collected_ptr,
+             inst_gc_registry: new FinalizationRegistry((i) => {
+-                    if (i == "instance") {
+-                        const memory_v = new DataView(HEAP8.buffer);
+-                        let v = memory_v.getInt32(Module.__wasm32_tb.instance_garbage_collected_ptr, true);
+-                        memory_v.setInt32(Module.__wasm32_tb.instance_garbage_collected_ptr, v + 1, true);
+-                    }
++                    HEAP32[Module.__wasm32_tb.instance_garbage_collected_ptr >>> 2] += i;
+             })
+         };
+ });
+@@ -1317,30 +1331,72 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
+     }
+ }
+ 
++#define BATCH 64
++#define BATCH_WAIT 4000
++#define QUEUED 0x40000000
++static __thread uint32_t queue[BATCH];
++static __thread int queue_len, queue_age;
++static __thread unsigned queue_flush_count;
++
++static void compile_queue(void)
++{
++    int fidx[BATCH];
++
++    instantiate_wasm(queue, queue_len, fidx);
++    for (int i = 0; i < queue_len; i++) {
++        *(int32_t *)(queue[i] + counter_vec_off) = INSTANTIATE_NUM;
++        add_instance_running_local(fidx[i], (void *)queue[i]);
++    }
++    queue_len = 0;
++}
++
+ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+                                             const void *v_tb_ptr)
+ {
+     ctx.env = env;
+     ctx.tb_ptr = (uint32_t*)v_tb_ptr;
+-    ctx.do_init = 1;
+     while (true) {
+-        trysleep();
+-        int tb_counter_ptr = (uint32_t)ctx.tb_ptr + counter_vec_off;
+         uint32_t res;
+-        int fidx = get_instance_running_local(ctx.tb_ptr);
++        int fidx;
++
++        trysleep();
++        ctx.do_init = 1;
++        fidx = get_instance_running_local(ctx.tb_ptr);
+         if (fidx > 0) {
+             res = ((wasm_func_ptr)(fidx))(&ctx);
+-        } else if (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM) {
+-            *(int32_t*)tb_counter_ptr += 1;
+-            res = tcg_qemu_tb_exec_tci(env);
+-        } else if (!can_add_instance()) {
+-            remove_instance_running_local();
+-            check_instance_garbage_collected();
+-            res = tcg_qemu_tb_exec_tci(env);
+         } else {
+-            int fidx = instantiate_wasm();
+-            add_instance_running_local(fidx, ctx.tb_ptr);
+-            res = ((wasm_func_ptr)(fidx))(&ctx);
++            int32_t *counter = (int32_t *)((uint32_t)ctx.tb_ptr + counter_vec_off);
++
++            if (*counter < INSTANTIATE_NUM) {
++                *counter += 1;
++            } else if (*counter != QUEUED) {
++                if (!can_add_instance()) {
++                    remove_instance_running_local();
++                }
++                /* A flush recycles the code buffer: what was queued is gone. */
++                unsigned fc = qatomic_read(&tb_ctx.tb_flush_count);
++                if (queue_flush_count != fc) {
++                    queue_flush_count = fc;
++                    queue_len = 0;
++                }
++                if (!queue_len) {
++                    queue_age = 0;
++                }
++                *counter = QUEUED;
++                queue[queue_len++] = (uint32_t)ctx.tb_ptr;
++                if (queue_len == BATCH) {
++                    compile_queue();
++                    continue;
++                }
++            } else if (++queue_age > BATCH_WAIT) {
++                if (queue_flush_count == qatomic_read(&tb_ctx.tb_flush_count) && queue_len) {
++                    compile_queue();
++                    continue;
++                }
++                /* queued by nobody (evicted meanwhile): start over */
++                *counter = INSTANTIATE_NUM;
++            }
++            res = tcg_qemu_tb_exec_tci(env);
+         }
+         if ((uint32_t)ctx.tb_ptr == 0) {
+             return res;
+diff --git a/tcg/wasm32.h b/tcg/wasm32.h
+index 82ac7e3..46bc830 100644
+--- a/tcg/wasm32.h
++++ b/tcg/wasm32.h
+@@ -37,6 +37,8 @@ int get_core_nums();
+ 
+ void init_wasm32();
+ 
+-#define INSTANTIATE_NUM 1500
++/* A TB is compiled to Wasm after this many interpreted runs. */
++extern int wasm_hot;
++#define INSTANTIATE_NUM wasm_hot
+ 
+ #endif
+diff --git a/tcg/wasm32/tcg-target.c.inc b/tcg/wasm32/tcg-target.c.inc
+index 3c85588..f7397f4 100644
+--- a/tcg/wasm32/tcg-target.c.inc
++++ b/tcg/wasm32/tcg-target.c.inc
+@@ -269,6 +269,8 @@ static const uint8_t tcg_target_reg_index[TCG_TARGET_NB_REGS] = {
+ };
+ 
+ #define BLOCK_PTR_IDX 16
++/* Locals 3..7 are 64-bit temporaries, 8..24 are R0..R15 and the block pointer. */
++#define WASM_REG_LOCAL_BASE 8
+ 
+ #define CTX_IDX 0
+ #define TMP32_LOCAL_ENV_IDX 1
+@@ -457,7 +459,12 @@ static void tcg_wasm_out_op_local_tee(TCGContext *s, uint8_t i)
+ 
+ static void tcg_wasm_out_op_global_get(TCGContext *s, uint8_t i)
+ {
+-    tcg_wasm_out_op_var(s, 0x23, i);
++    /*
++     * Guest registers live in Wasm locals so that the engine can keep them in machine
++     * registers. The instance's globals only hold them while Asyncify unwinds the stack:
++     * see UNWIND_SPILL below and the prologue in tcg.c.
++     */
++    tcg_wasm_out_op_var(s, 0x20, WASM_REG_LOCAL_BASE + i);
+ }
+ 
+ static void tcg_wasm_out_op_global_set(TCGContext *s, uint8_t i)
+@@ -465,7 +472,7 @@ static void tcg_wasm_out_op_global_set(TCGContext *s, uint8_t i)
+     if (i == tcg_target_reg_index[TCG_REG_R14]) {
+         env_cached = false;
+     }
+-    tcg_wasm_out_op_var(s, 0x24, i);
++    tcg_wasm_out_op_var(s, 0x21, WASM_REG_LOCAL_BASE + i);
+ }
+ 
+ static void tcg_wasm_out_op_global_get_r_i32(TCGContext *s, TCGReg r0)
+@@ -587,7 +594,16 @@ static void tcg_wasm_out_op_return(TCGContext *s)
+ static void tcg_wasm_out_op_call(TCGContext *s, uint32_t func_idx)
+ {
+     tcg_wasm_out8(s, 0x10);
+-    tcg_wasm_out_leb128_uint32_t(s, func_idx);
++    /* Five-byte LEB: the index is rewritten when the TB joins a module. */
++    if (wasm_reloc_pos >= WASM_RELOC_MAX) {
++        siglongjmp(s->jmp_trans, -2);
++    }
++    wasm_relocs[wasm_reloc_pos++] = cur_sub_buf_off_rel();
++    tcg_wasm_out8(s, 0x80 | func_idx);
++    tcg_wasm_out8(s, 0x80);
++    tcg_wasm_out8(s, 0x80);
++    tcg_wasm_out8(s, 0x80);
++    tcg_wasm_out8(s, 0x00);
+ }
+ 
+ static void tcg_wasm_out_op_i64_extend_i32_u(TCGContext *s)
+@@ -885,7 +901,8 @@ static void tcg_wasm_out_clz64(TCGContext *s, TCGReg ret, TCGReg arg1, TCGReg ar
+ 
+ static void tcg_wasm_out_clz32(TCGContext *s, TCGReg ret, TCGReg arg1, TCGReg arg2){
+     tcg_wasm_out_op_global_get_r(s, arg1);
+-    tcg_wasm_out_op_i64_eqz(s);
++    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i32_eqz(s);
+     tcg_wasm_out_op_if_ret_i32(s);
+     tcg_wasm_out_op_global_get_r(s, arg2);
+     tcg_wasm_out_op_i32_wrap_i64(s);
+@@ -912,7 +929,8 @@ static void tcg_wasm_out_ctz64(TCGContext *s, TCGReg ret, TCGReg arg1, TCGReg ar
+ 
+ static void tcg_wasm_out_ctz32(TCGContext *s, TCGReg ret, TCGReg arg1, TCGReg arg2){
+     tcg_wasm_out_op_global_get_r(s, arg1);
+-    tcg_wasm_out_op_i64_eqz(s);
++    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i32_eqz(s);
+     tcg_wasm_out_op_if_ret_i32(s);
+     tcg_wasm_out_op_global_get_r(s, arg2);
+     tcg_wasm_out_op_i32_wrap_i64(s);
+@@ -1443,6 +1461,7 @@ static void tcg_wasm_out_sub2(TCGContext *s, TCGReg retl, TCGReg reth,
+         tcg_wasm_out_op_local_get(s, TMP64_0_IDX);
+         tcg_wasm_out_op_global_get_r(s, al);
+         tcg_wasm_out_op_i64_gt_u(s);
++        tcg_wasm_out_op_i64_extend_i32_u(s);
+ 
+         tcg_wasm_out_op_local_get(s, TMP64_0_IDX);
+         tcg_wasm_out_op_global_set_r(s, retl);
+@@ -1452,6 +1471,7 @@ static void tcg_wasm_out_sub2(TCGContext *s, TCGReg retl, TCGReg reth,
+         tcg_wasm_out_op_global_get_r(s, retl);
+         tcg_wasm_out_op_global_get_r(s, al);
+         tcg_wasm_out_op_i64_gt_u(s);
++        tcg_wasm_out_op_i64_extend_i32_u(s);
+     }
+ 
+     tcg_wasm_out_op_i64_sub(s);
+@@ -1461,7 +1481,11 @@ static void tcg_wasm_out_sub2(TCGContext *s, TCGReg retl, TCGReg reth,
+ static void tcg_wasm_out_mulu2_i32(TCGContext *s, TCGReg retl, TCGReg reth, TCGReg arg1, TCGReg arg2)
+ {
+     tcg_wasm_out_op_global_get_r(s, arg1);
++    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i64_extend_i32_u(s);
+     tcg_wasm_out_op_global_get_r(s, arg2);
++    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i64_extend_i32_u(s);
+     tcg_wasm_out_op_i64_mul(s);
+     tcg_wasm_out_op_set_r_as_i64(s, retl, reth);
+ }
+@@ -1469,7 +1493,11 @@ static void tcg_wasm_out_mulu2_i32(TCGContext *s, TCGReg retl, TCGReg reth, TCGR
+ static void tcg_wasm_out_muls2_i32(TCGContext *s, TCGReg retl, TCGReg reth, TCGReg arg1, TCGReg arg2)
+ {
+     tcg_wasm_out_op_global_get_r(s, arg1);
++    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i64_extend_i32_s(s);
+     tcg_wasm_out_op_global_get_r(s, arg2);
++    tcg_wasm_out_op_i32_wrap_i64(s);
++    tcg_wasm_out_op_i64_extend_i32_s(s);
+     tcg_wasm_out_op_i64_mul(s);
+     tcg_wasm_out_op_set_r_as_i64(s, retl, reth);
+ }
+@@ -1501,6 +1529,7 @@ static void tcg_wasm_out_ctpop_i32(TCGContext *s, TCGReg dest, TCGReg src)
+     tcg_wasm_out_op_global_get_r(s, src);
+     tcg_wasm_out_op_i32_wrap_i64(s);
+     tcg_wasm_out_op_i32_popcnt(s);
++    tcg_wasm_out_op_i64_extend_i32_u(s);
+     tcg_wasm_out_op_global_set_r(s, dest);
+ }
+ 
+@@ -1555,7 +1584,7 @@ static void tcg_wasm_out_extract(TCGContext *s, TCGReg dest, TCGReg arg1, int po
+     int rs;
+     switch (type) {
+     case TCG_TYPE_I32:
+-        rs = 32 - len;
++        rs = 64 - len; /* the shifts below are 64-bit; 32 - len left the upper field bits in */
+         break;
+     case TCG_TYPE_I64:
+         rs = 64 - len;
+@@ -1744,13 +1773,16 @@ static void tcg_wasm_out_label_idx(TCGContext *s, int label)
+     env_cached = false;
+ }
+ 
+-__thread int current_label[100];
++#define CUR_LABEL_MAX 2000
++__thread int current_label[CUR_LABEL_MAX];
+ __thread int current_label_pos;
+ 
+ static void tcg_out_label_cb(TCGContext *s, TCGLabel *l)
+ {
+     current_label[current_label_pos++] = l->id;
+-    tcg_debug_assert(current_label_pos < 100);
++    if (current_label_pos >= CUR_LABEL_MAX) {
++        abort();
++    }
+     tcg_wasm_out_label_idx(s, l->id + 1);
+ }
+ 
+@@ -2136,8 +2168,7 @@ static void tcg_wasm_out_call(TCGContext *s, const tcg_insn_unit *func,
+     tcg_wasm_out_ctx_i32_load(s, UNWINDING_OFF);
+     tcg_wasm_out_op_i32_eq(s);
+     tcg_wasm_out_op_if_noret(s);
+-    tcg_wasm_out_op_i32_const(s, 0);
+-    tcg_wasm_out_op_return(s);
++    tcg_wasm_out_op_br(s, 3); /* UNWIND_SPILL: out of if, block, loop */
+     tcg_wasm_out_op_end(s);
+ }
+ 
+@@ -2384,8 +2415,7 @@ static void tcg_wasm_out_qemu_ld(TCGContext *s, const TCGArg *args, bool is_64)
+     tcg_wasm_out_op_i32_eqz(s);
+ 
+     tcg_wasm_out_op_if_noret(s);
+-    tcg_wasm_out_op_i32_const(s, 0);
+-    tcg_wasm_out_op_return(s);
++    tcg_wasm_out_op_br(s, 4); /* UNWIND_SPILL: out of if, if, block, loop */
+     tcg_wasm_out_op_end(s);
+     tcg_wasm_out_op_end(s);
+ }
+@@ -2522,8 +2552,7 @@ static void tcg_wasm_out_qemu_st(TCGContext *s, const TCGArg *args, bool is_64)
+     tcg_wasm_out_ctx_i32_load(s, DONE_FLAG_OFF);
+     tcg_wasm_out_op_i32_eqz(s);
+     tcg_wasm_out_op_if_noret(s);
+-    tcg_wasm_out_op_i32_const(s, 0);
+-    tcg_wasm_out_op_return(s);
++    tcg_wasm_out_op_br(s, 4); /* UNWIND_SPILL: out of if, if, block, loop */
+     tcg_wasm_out_op_end(s);
+     tcg_wasm_out_op_end(s);
+ }
+@@ -3688,10 +3717,10 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
+         tcg_out_not(s, opc, args[0], args[1]);
+         break;
+     case INDEX_op_ctpop_i32:
+-        tcg_out_ctpop_i32(s, opc, args[1], args[2]);
++        tcg_out_ctpop_i32(s, opc, args[0], args[1]);
+         break;
+     case INDEX_op_ctpop_i64:
+-        tcg_out_ctpop_i64(s, opc, args[1], args[2]);
++        tcg_out_ctpop_i64(s, opc, args[0], args[1]);
+         break;
+     case INDEX_op_add2_i32:
+     case INDEX_op_add2_i64:
+diff --git a/tcg/wasm32/tcg-target.h b/tcg/wasm32/tcg-target.h
+index 37ad4b9..701d476 100644
+--- a/tcg/wasm32/tcg-target.h
++++ b/tcg/wasm32/tcg-target.h
+@@ -95,8 +95,8 @@
+ #define TCG_TARGET_HAS_negsetcond_i64   0
+ #define TCG_TARGET_HAS_movcond_i64      1
+ #define TCG_TARGET_HAS_muls2_i64        0
+-#define TCG_TARGET_HAS_add2_i32         1
+-#define TCG_TARGET_HAS_sub2_i32         1
++#define TCG_TARGET_HAS_add2_i32         0
++#define TCG_TARGET_HAS_sub2_i32         0
+ #define TCG_TARGET_HAS_mulu2_i32        1
+ #define TCG_TARGET_HAS_add2_i64         1
+ #define TCG_TARGET_HAS_sub2_i64         1
+diff --git a/ui/meson.build b/ui/meson.build
+index 0ccb338..fac4f97 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -17,6 +17,7 @@ system_ss.add(files(
+   'ui-hmp-cmds.c',
+   'ui-qmp-cmds.c',
+   'util.c',
++  'webpc.c',
+ ))
+ system_ss.add(when: pixman, if_true: files('console-vc.c'), if_false: files('console-vc-stubs.c'))
+ if dbus_display
+diff --git a/ui/webpc.c b/ui/webpc.c
+new file mode 100644
+index 0000000..f07544c
+--- /dev/null
++++ b/ui/webpc.c
+@@ -0,0 +1,171 @@
++/*
++ * webpc: canvas display, input queue and snapshot control for QEMU in a browser.
++ * JS (main browser thread) reads the framebuffer straight from shared memory and
++ * pushes input events into a lock-free ring that the QEMU main loop drains.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/atomic.h"
++#include "qemu/main-loop.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#include "migration/snapshot.h"
++#include "sysemu/runstate.h"
++#include "webpc.h"
++#include <emscripten.h>
++
++enum { EV_KEY = 1, EV_ABS, EV_BTN, EV_WHEEL, EV_SAVE, EV_PAUSE, EV_RESUME, EV_RESET, EV_POWER };
++
++typedef struct { int type, a, b, c; } WebEv;
++#define RING 1024
++static WebEv ring[RING];
++static unsigned rhead, rtail;
++
++/* fb, width, height, stride, frame counter, save state (0 idle, 1 busy, 2 ok, 3 failed), running */
++static int state[8];
++static DisplayChangeListener dcl;
++static QEMUTimer *timer;
++
++extern int wasm_hot, wasm_max;
++/* Set before main() runs. */
++EMSCRIPTEN_KEEPALIVE void webpc_opt(int hot, int max)
++{
++    wasm_hot = hot;
++    wasm_max = max;
++}
++EMSCRIPTEN_KEEPALIVE int *webpc_state(void) { return state; }
++
++/* Called on the browser main thread only (single producer). */
++EMSCRIPTEN_KEEPALIVE int webpc_push(int type, int a, int b, int c)
++{
++    unsigned h = rhead;
++    if (h - qatomic_load_acquire(&rtail) >= RING) {
++        return 0;
++    }
++    ring[h % RING] = (WebEv){ type, a, b, c };
++    qatomic_store_release(&rhead, h + 1);
++    return 1;
++}
++
++/*
++ * Snapshots alternate between two names and the old one goes only once the new one is
++ * complete: the tab may be closed at any moment, and Windows does not survive losing the
++ * snapshot halfway through its setup.
++ */
++static void do_save(int mem, int cpus, int slot)
++{
++    g_autofree char *base = g_strdup_printf("ready.m%d.c%d", mem, cpus);
++    g_autofree char *name = g_strdup_printf("%s.%c", base, slot ? 'b' : 'a');
++    g_autofree char *old = g_strdup_printf("%s.%c", base, slot ? 'a' : 'b');
++    Error *err = NULL;
++
++    qatomic_set(&state[5], 1);
++    bool was = runstate_is_running();
++    vm_stop(RUN_STATE_SAVE_VM);
++    bool ok = save_snapshot(name, true, NULL, false, NULL, &err);
++    if (ok) {
++        delete_snapshot(old, false, NULL, NULL);
++        delete_snapshot(base, false, NULL, NULL);
++    } else {
++        error_report_err(err);
++    }
++    if (was) {
++        vm_start();
++    }
++    qatomic_set(&state[5], ok ? 2 : 3);
++}
++
++static void drain(void *opaque)
++{
++    bool sync = false;
++    static const InputButton btn[] = { INPUT_BUTTON_LEFT, INPUT_BUTTON_MIDDLE, INPUT_BUTTON_RIGHT };
++
++    while (rtail != qatomic_load_acquire(&rhead)) {
++        WebEv e = ring[rtail % RING];
++        qatomic_store_release(&rtail, rtail + 1);
++        switch (e.type) {
++        case EV_KEY:
++            qemu_input_event_send_key_number(dcl.con, e.a, e.b);
++            break;
++        case EV_ABS:
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, e.a, 0, 0x7fff);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, e.b, 0, 0x7fff);
++            sync = true;
++            break;
++        case EV_BTN:
++            if (e.a >= 0 && e.a < 3) {
++                qemu_input_queue_btn(dcl.con, btn[e.a], e.b);
++                qemu_input_event_sync();
++                sync = false;
++            }
++            break;
++        case EV_WHEEL: {
++            InputButton b = e.a < 0 ? INPUT_BUTTON_WHEEL_UP : INPUT_BUTTON_WHEEL_DOWN;
++            qemu_input_queue_btn(dcl.con, b, true);
++            qemu_input_event_sync();
++            qemu_input_queue_btn(dcl.con, b, false);
++            qemu_input_event_sync();
++            break;
++        }
++        case EV_SAVE:   do_save(e.a, e.b, e.c); break;
++        case EV_PAUSE:  vm_stop(RUN_STATE_PAUSED); break;
++        case EV_RESUME: vm_start(); break;
++        case EV_RESET:  qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_UI); break;
++        case EV_POWER:  qemu_system_powerdown_request(); break;
++        }
++    }
++    if (sync) {
++        qemu_input_event_sync();
++    }
++    qatomic_set(&state[6], runstate_is_running());
++    state[7] = (uint32_t)(uintptr_t)sbrk(0) >> 20;
++    timer_mod(timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
++}
++
++static void web_refresh(DisplayChangeListener *d) { graphic_hw_update(d->con); }
++
++static void web_update(DisplayChangeListener *d, int x, int y, int w, int h)
++{
++    qatomic_inc(&state[4]);
++}
++
++static void web_switch(DisplayChangeListener *d, DisplaySurface *s)
++{
++    if (!s) {
++        qatomic_set(&state[0], 0);
++        return;
++    }
++    qatomic_set(&state[0], 0);
++    state[1] = surface_width(s);
++    state[2] = surface_height(s);
++    state[3] = surface_stride(s);
++    qatomic_set(&state[0], (int)(uintptr_t)surface_data(s));
++    qatomic_inc(&state[4]);
++}
++
++/* Anything but 32 bpp is converted by QEMU, so JS handles one pixel layout. */
++static bool web_check_format(DisplayChangeListener *d, pixman_format_code_t f)
++{
++    return f == PIXMAN_x8r8g8b8;
++}
++
++static const DisplayChangeListenerOps ops = {
++    .dpy_name = "webpc",
++    .dpy_refresh = web_refresh,
++    .dpy_gfx_update = web_update,
++    .dpy_gfx_switch = web_switch,
++    .dpy_gfx_check_format = web_check_format,
++};
++
++void webpc_init(void)
++{
++    QemuConsole *con = qemu_console_lookup_by_index(0);
++    if (con && qemu_console_is_graphic(con)) {
++        dcl.con = con;
++        dcl.ops = &ops;
++        register_displaychangelistener(&dcl);
++    }
++    timer = timer_new_ms(QEMU_CLOCK_REALTIME, drain, NULL);
++    timer_mod(timer, 0);
++}
+diff --git a/util/coroutine-ucontext.c b/util/coroutine-ucontext.c
+index 7b304c7..8ef603d 100644
+--- a/util/coroutine-ucontext.c
++++ b/util/coroutine-ucontext.c
+@@ -119,13 +119,11 @@ void finish_switch_fiber(void *fake_stack_save)
+ 
+ /* always_inline is required to avoid TSan runtime fatal errors. */
+ static inline __attribute__((always_inline))
+-void start_switch_fiber_asan(CoroutineAction action, void **fake_stack_save,
++void start_switch_fiber_asan(void **fake_stack_save,
+                              const void *bottom, size_t size)
+ {
+ #ifdef CONFIG_ASAN
+-    __sanitizer_start_switch_fiber(
+-            action == COROUTINE_TERMINATE ? NULL : fake_stack_save,
+-            bottom, size);
++    __sanitizer_start_switch_fiber(fake_stack_save, bottom, size);
+ #endif
+ }
+ 
+@@ -165,7 +163,7 @@ static void coroutine_trampoline(int i0, int i1)
+     if (!sigsetjmp(self->env, 0)) {
+         CoroutineUContext *leaderp = get_ptr_leader();
+ 
+-        start_switch_fiber_asan(COROUTINE_YIELD, &fake_stack_save,
++        start_switch_fiber_asan(&fake_stack_save,
+                                 leaderp->stack, leaderp->stack_size);
+         start_switch_fiber_tsan(&fake_stack_save, self, true); /* true=caller */
+         siglongjmp(*(sigjmp_buf *)co->entry_arg, 1);
+@@ -226,8 +224,7 @@ Coroutine *qemu_coroutine_new(void)
+ 
+     /* swapcontext() in, siglongjmp() back out */
+     if (!sigsetjmp(old_env, 0)) {
+-        start_switch_fiber_asan(COROUTINE_YIELD, &fake_stack_save, co->stack,
+-                                co->stack_size);
++        start_switch_fiber_asan(&fake_stack_save, co->stack, co->stack_size);
+         start_switch_fiber_tsan(&fake_stack_save,
+                                 co, false); /* false=not caller */
+ 
+@@ -269,10 +266,28 @@ static inline void valgrind_stack_deregister(CoroutineUContext *co)
+ #endif
+ #endif
+ 
++#if defined(CONFIG_ASAN) && defined(CONFIG_COROUTINE_POOL)
++static void coroutine_fn terminate_asan(void *opaque)
++{
++    CoroutineUContext *to = DO_UPCAST(CoroutineUContext, base, opaque);
++
++    set_current(opaque);
++    start_switch_fiber_asan(NULL, to->stack, to->stack_size);
++    G_STATIC_ASSERT(!IS_ENABLED(CONFIG_TSAN));
++    siglongjmp(to->env, COROUTINE_ENTER);
++}
++#endif
++
+ void qemu_coroutine_delete(Coroutine *co_)
+ {
+     CoroutineUContext *co = DO_UPCAST(CoroutineUContext, base, co_);
+ 
++#if defined(CONFIG_ASAN) && defined(CONFIG_COROUTINE_POOL)
++    co_->entry_arg = qemu_coroutine_self();
++    co_->entry = terminate_asan;
++    qemu_coroutine_switch(co_->entry_arg, co_, COROUTINE_ENTER);
++#endif
++
+ #ifdef CONFIG_VALGRIND_H
+     valgrind_stack_deregister(co);
+ #endif
+@@ -305,8 +320,10 @@ qemu_coroutine_switch(Coroutine *from_, Coroutine *to_,
+ 
+     ret = sigsetjmp(from->env, 0);
+     if (ret == 0) {
+-        start_switch_fiber_asan(action, &fake_stack_save, to->stack,
+-                                to->stack_size);
++        start_switch_fiber_asan(IS_ENABLED(CONFIG_COROUTINE_POOL) ||
++                                action != COROUTINE_TERMINATE ?
++                                    &fake_stack_save : NULL,
++                                to->stack, to->stack_size);
+         start_switch_fiber_tsan(&fake_stack_save,
+                                 to, false); /* false=not caller */
+         siglongjmp(to->env, action);
+diff --git a/util/cpuinfo-ppc.c b/util/cpuinfo-ppc.c
+index 1ea3db0..b2d8893 100644
+--- a/util/cpuinfo-ppc.c
++++ b/util/cpuinfo-ppc.c
+@@ -6,10 +6,10 @@
+ #include "qemu/osdep.h"
+ #include "host/cpuinfo.h"
+ 
++#include <asm/cputable.h>
+ #ifdef CONFIG_GETAUXVAL
+ # include <sys/auxv.h>
+ #else
+-# include <asm/cputable.h>
+ # include "elf.h"
+ #endif
+ 
+@@ -40,7 +40,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
+         info |= CPUINFO_V2_06;
+     }
+ 
+-    if (hwcap2 & PPC_FEATURE2_HAS_ISEL) {
++    if (hwcap2 & PPC_FEATURE2_ISEL) {
+         info |= CPUINFO_ISEL;
+     }
+     if (hwcap & PPC_FEATURE_HAS_ALTIVEC) {
+@@ -53,7 +53,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
+              * always have both anyway, since VSX came with Power7
+              * and crypto came with Power8.
+              */
+-            if (hwcap2 & PPC_FEATURE2_HAS_VEC_CRYPTO) {
++            if (hwcap2 & PPC_FEATURE2_VEC_CRYPTO) {
+                 info |= CPUINFO_CRYPTO;
+             }
+         }
+diff --git a/util/event_notifier-posix.c b/util/event_notifier-posix.c
+index 76420c5..960bc3a 100644
+--- a/util/event_notifier-posix.c
++++ b/util/event_notifier-posix.c
+@@ -19,6 +19,59 @@
+ #include <sys/eventfd.h>
+ #endif
+ 
++#ifdef EMSCRIPTEN
++#include "qemu/atomic.h"
++#include "qemu/webfd.h"
++#include <emscripten/threading.h>
++
++uint32_t webfd_flag[WEBFD_MAX], webfd_wake;
++static uint32_t webfd_used[WEBFD_MAX];
++
++int event_notifier_init(EventNotifier *e, int active)
++{
++    for (int i = 0; i < WEBFD_MAX; i++) {
++        if (!qatomic_xchg(&webfd_used[i], 1)) {
++            qatomic_set(&webfd_flag[i], 0);
++            e->rfd = e->wfd = WEBFD_BASE + i;
++            e->initialized = true;
++            if (active) {
++                event_notifier_set(e);
++            }
++            return 0;
++        }
++    }
++    return -EMFILE;
++}
++
++void event_notifier_cleanup(EventNotifier *e)
++{
++    if (e->initialized) {
++        qatomic_set(&webfd_used[e->rfd - WEBFD_BASE], 0);
++        e->rfd = e->wfd = -1;
++        e->initialized = false;
++    }
++}
++
++int event_notifier_get_fd(const EventNotifier *e) { return e->rfd; }
++int event_notifier_get_wfd(const EventNotifier *e) { return e->wfd; }
++
++int event_notifier_set(EventNotifier *e)
++{
++    if (!e->initialized) {
++        return -1;
++    }
++    if (!qatomic_xchg(&webfd_flag[e->wfd - WEBFD_BASE], 1)) {
++        qatomic_inc(&webfd_wake);
++        emscripten_futex_wake(&webfd_wake, INT_MAX);
++    }
++    return 0;
++}
++
++int event_notifier_test_and_clear(EventNotifier *e)
++{
++    return e->initialized && qatomic_xchg(&webfd_flag[e->rfd - WEBFD_BASE], 0);
++}
++#else
+ #ifdef CONFIG_EVENTFD
+ /*
+  * Initialize @e with existing file descriptor @fd.
+@@ -140,3 +193,5 @@ int event_notifier_test_and_clear(EventNotifier *e)
+ 
+     return value;
+ }
++
++#endif /* EMSCRIPTEN */
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 6a0de33..5e58af0 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -332,6 +332,49 @@ int qemu_timeout_ns_to_ms(int64_t ns)
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
++#ifdef EMSCRIPTEN
++#include "qemu/webfd.h"
++#include <emscripten/threading.h>
++/* Real descriptors (glib's own wakeup pipe) are rare events: look at them now and then. */
++#define REAL_FD_NS (50 * SCALE_MS)
++int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
++{
++    static __thread int64_t last_real;
++    int64_t end = timeout < 0 ? INT64_MAX : get_clock() + timeout;
++
++    for (;;) {
++        uint32_t seq = qatomic_load_acquire(&webfd_wake);
++        int n = 0;
++        bool real = false;
++        int64_t now;
++
++        for (guint i = 0; i < nfds; i++) {
++            fds[i].revents = 0;
++            if (!is_webfd(fds[i].fd)) {
++                real = true;
++            } else if ((fds[i].events & G_IO_IN) &&
++                       qatomic_load_acquire(&webfd_flag[fds[i].fd - WEBFD_BASE])) {
++                fds[i].revents = G_IO_IN;
++                n++;
++            }
++        }
++        now = get_clock();
++        if (real && now - last_real > REAL_FD_NS) {
++            last_real = now;
++            for (guint i = 0; i < nfds; i++) {
++                if (!is_webfd(fds[i].fd) && g_poll(&fds[i], 1, 0) > 0) {
++                    n++;
++                }
++            }
++        }
++        if (n || now >= end) {
++            return n;
++        }
++        int64_t w = MIN(end - now, real ? REAL_FD_NS : 1000 * SCALE_MS);
++        emscripten_futex_wait(&webfd_wake, seq, w / 1e6);
++    }
++}
++#else
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
+ #ifdef CONFIG_PPOLL
+@@ -354,6 +397,7 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif
+ }
++#endif
+ 
+ 
+ void timer_init_full(QEMUTimer *ts,

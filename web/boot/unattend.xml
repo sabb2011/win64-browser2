@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+<settings pass="specialize"><component name="Microsoft-Windows-Shell-Setup" @C><ComputerName>BROWSER-PC</ComputerName>@KEY<TimeZone>Russian Standard Time</TimeZone></component></settings>
+<settings pass="oobeSystem">
+<component name="Microsoft-Windows-International-Core" @C><InputLocale>0409:00000409;0419:00000419</InputLocale><SystemLocale>ru-RU</SystemLocale><UILanguage>@LANG</UILanguage><UserLocale>ru-RU</UserLocale></component>
+<component name="Microsoft-Windows-Shell-Setup" @C>
+<OOBE><HideEULAPage>true</HideEULAPage><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><NetworkLocation>Work</NetworkLocation><ProtectYourPC>3</ProtectYourPC><SkipMachineOOBE>true</SkipMachineOOBE><SkipUserOOBE>true</SkipUserOOBE></OOBE>
+<UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>User</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
+<AutoLogon><Enabled>true</Enabled><Username>User</Username><Password><Value></Value><PlainText>true</PlainText></Password><LogonCount>9999</LogonCount></AutoLogon>
+<FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd /c start /min C:\Windows\Setup\Scripts\tune.cmd</CommandLine></SynchronousCommand></FirstLogonCommands>
+</component></settings></unattend>
